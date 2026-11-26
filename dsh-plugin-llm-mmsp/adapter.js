@@ -6,14 +6,17 @@
  * `tool_result.done` items on user-role messages (consecutive results fold
  * together), images become `inline_data.done` bytes, and tool-call ids that
  * upstream gateways could reject are remapped to `call_…` ids consistently
- * for the call and its result within one request.
+ * for the call and its result within one request. A replayed tool call's
+ * `arguments` is the JSON text of its argument object, forwarded as stored.
  *
  * Response side: UniEvents map onto the Harness chunk protocol — `text.*`,
  * `thinking.*`, and `tool_call.*` items open and close blocks, the `stop`
  * event's `usage_metadata` maps onto the disjoint DSH token accounting
  * (`prompt_tokens` is uncached input; `cached_tokens` rides separately), and
  * an upstream that reports `finish_reason: "stop"` after tool calls is
- * corrected to `tool-calls`.
+ * corrected to `tool-calls`. A closed tool call's `arguments` is JSON text
+ * (MMSP 0.5.9+, MMSP-RFC-0002 §3.4) and reaches Harness without a
+ * parse/serialize round trip, so digits the model wrote survive.
  *
  * @module dsh-plugin-llm-mmsp/adapter
  */
@@ -66,6 +69,49 @@ function parseArguments(raw, warn) {
     warn?.(`MMSP: stored tool-call arguments are not valid JSON; sent an empty object`)
     return {}
   }
+}
+
+/** Whether a JSON text is the JSON of an object, the only shape MMSP replays. */
+function isJsonObjectText(text) {
+  try {
+    const parsed = JSON.parse(text)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+  } catch {
+    return false
+  }
+}
+
+/** Replay a stored assistant tool call the way MMSP expects it: a
+ * `tool_call.done` item's `arguments` is the JSON text of the argument object
+ * (MMSP-RFC-0002 §3.4), forwarded as stored so large integers and long
+ * decimals keep every digit. Text that is not the JSON of an object raises
+ * `InvalidMessageError` before the request, so it degrades to an empty object.
+ * @param raw - the stored tool-call argument string.
+ * @param warn - sink for skipped-content diagnostics.
+ * @returns the JSON text to send.
+ */
+function replayArguments(raw, warn) {
+  if (typeof raw === 'string' && raw.length > 0 && isJsonObjectText(raw)) return raw
+  warn?.('MMSP: stored tool-call arguments are not the JSON text of an object; sent an empty object')
+  return '{}'
+}
+
+/** The closed tool call's arguments as Harness expects them: the JSON text of
+ * the argument object. MMSP 0.5.9+ delivers `tool_call.done.arguments` as the
+ * JSON text the model wrote (MMSP-RFC-0002 §3.4), passed through untouched;
+ * an older server delivers a parsed object, which is re-serialized. A `.done`
+ * without usable arguments falls back to the streamed fragments, then to `{}`.
+ * @param done - the `.done` item's `arguments`.
+ * @param streamed - the concatenated `tool_call.delta` fragments of this call.
+ * @param warn - sink for skipped-content diagnostics.
+ * @returns the JSON text for the Harness tool-call block.
+ */
+function doneArguments(done, streamed, warn) {
+  if (typeof done === 'string' && done.length > 0) return done
+  if (done !== null && typeof done === 'object') return JSON.stringify(done)
+  if (streamed.length > 0) return JSON.stringify(parseArguments(streamed, warn))
+  warn?.('MMSP: tool_call.done carried no arguments; sent an empty object')
+  return '{}'
 }
 
 /** One user-image occurrence as an MMSP inline item.
@@ -144,7 +190,7 @@ export async function buildWireRequest(options, profile, hooks) {
             items.push({
               type: 'tool_call.done',
               name: block.name,
-              arguments: parseArguments(block.arguments, hooks.warn),
+              arguments: replayArguments(block.arguments, hooks.warn),
               tool_call_id: remapToolCallId(block.id, idMap),
             })
           } else if (block.type === 'image') {
@@ -369,11 +415,12 @@ export async function* translateEvents(events, model, warn) {
         case 'tool_call.done': {
           const id = typeof item.tool_call_id === 'string' && item.tool_call_id.length > 0 ? item.tool_call_id : ''
           const name = typeof item.name === 'string' ? item.name : ''
+          const streamed = state.current?.kind === 'tool-call' ? state.current.args : ''
           const closed = {
             type: 'tool-call',
             id: ToolCallId(id),
             name,
-            arguments: JSON.stringify(item.arguments !== null && typeof item.arguments === 'object' ? item.arguments : {}),
+            arguments: doneArguments(item.arguments, streamed, warn),
           }
           if (state.current?.kind !== 'tool-call') {
             yield* startBlock('tool-call', id, name)

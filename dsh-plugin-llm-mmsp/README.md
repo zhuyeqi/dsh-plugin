@@ -75,6 +75,8 @@ DeepSeek Harness ──MMSP POST {base}/stream (SSE UniEvent)──▶ MMSP serv
 - **system/developer → `config.system_prompt`**(多段合并);`max_tokens`/`temperature`/`tools`/`thinking_level` 逐一映射。
 - **工具结果回传**:role `tool` → `tool_result.done`(挂在 user 消息上,连续合并)。
 - **工具调用 id**:不匹配保守格式(`[A-Za-z0-9_-]{8,128}`)的历史 id(跨 provider 会话、手写数据)会在单次请求内一致地重映射为 `call_<hex>`,上游网关的 id 校验不会再 400。
+- **工具参数是 JSON 文本**(MMSP 0.5.9+/MMSP-RFC-0002 §3.4):`tool_call.done.arguments` 是模型写出的 JSON 文本,适配器**原样透传**给 Harness(不 parse/serialize,大整数、长小数不丢精度);旧服务端仍发对象时兼容地序列化;`.done` 缺参数时回退到 `tool_call.delta` 拼接结果。回放历史里的工具调用同样发 JSON 文本——MMSP 0.5.9 起对象形式只是过渡兼容,0.6.0 起会被拒绝(`InvalidMessageError`)。
+  - 症状回溯:2026-11-18 MMSP 0.5.9 上线后 go.penguin.ooo 把 `arguments` 从对象改成字符串,旧适配器只认对象 → 所有工具调用参数变成 `{}`(报 `invalid arguments: missing required property …`),已修复。
 - **thinking**:流式输出 `thinking.delta/done` → DSH `reasoning` 块;历史回放默认丢弃(`replayThinking` 可开)。
 - **finish_reason 纠偏**:上游在工具调用后报 `stop`(而非 MMSP 规范的 `tool_call`)时,纠正为 `tool-calls`,保证 agent 循环派发工具。
 - **usage 语义**:`prompt_tokens`=未命中缓存输入,`cached_tokens` 单列;`output = thoughts + response`;`reasoningTokens` 取 `thoughts_tokens`。

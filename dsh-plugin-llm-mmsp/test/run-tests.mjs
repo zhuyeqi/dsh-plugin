@@ -153,7 +153,8 @@ test('request translation: system fold, tools, thinking_level, reasoning dropped
   const call = assistant.content_items[1]
   assert.equal(call.type, 'tool_call.done')
   assert.equal(call.name, 'get_weather')
-  assert.deepEqual(call.arguments, { city: 'SF' })
+  // MMSP-RFC-0002 §3.4: replayed arguments are the JSON text, forwarded as stored
+  assert.equal(call.arguments, '{"city":"SF"}')
   assert.match(call.tool_call_id, /^call_[0-9a-f]{32}$/)
   // tool result remapped to the same wire id, folded into a user message
   assert.equal(toolUser.role, 'user')
@@ -244,6 +245,106 @@ test('stream translation: tool calls with stop-after-tool correction', async () 
   } finally {
     await server.close()
   }
+})
+
+test('stream translation: tool_call.done arguments as JSON text keep every digit (MMSP 0.5.9+)', async () => {
+  // MMSP 0.5.9 (2026-11-18) delivers `tool_call.done.arguments` as the JSON text
+  // the model wrote instead of a parsed object (MMSP-RFC-0002 §3.4). The text
+  // must reach Harness untouched: a parse/serialize round trip would turn
+  // 900719925474099312345 into 900719925474099320000, and dropping it as
+  // "not an object" sends every tool call out with `{}`.
+  const server = await startServer()
+  try {
+    const profile = makeProfile({ baseURL: server.url })
+    const text = '{"a": 1, "b": 900719925474099312345, "note": "hello \\"quoted\\" world"}'
+    server.handler = async () => ({
+      sse: true,
+      frames: [
+        { role: 'assistant', event_type: 'delta', content_items: [{ type: 'tool_call.delta', name: 'echo_args', arguments: '', tool_call_id: 'call_00_tlTFljQJOZmDyMNbv2dE5949' }] },
+        { role: 'assistant', event_type: 'delta', content_items: [{ type: 'tool_call.delta', name: '', arguments: text.slice(0, 9), tool_call_id: '' }] },
+        { role: 'assistant', event_type: 'delta', content_items: [{ type: 'tool_call.done', name: 'echo_args', arguments: text, tool_call_id: 'call_00_tlTFljQJOZmDyMNbv2dE5949' }] },
+        // go.penguin.ooo reports "stop" after a tool call; the adapter corrects it
+        { role: 'assistant', event_type: 'stop', content_items: [], usage_metadata: { cached_tokens: 0, prompt_tokens: 351, thoughts_tokens: 83, response_tokens: 81 }, finish_reason: 'stop' },
+        '[DONE]',
+      ],
+    })
+    const warnings = []
+    const adapter = makeAdapter(profile, warnings)
+    const chunks = await collect(adapter.stream({
+      provider: 'penguin-go',
+      model: 'deepseek-flash',
+      messages: [{ role: 'user', id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: 'call it' }] }],
+    }))
+    const end = chunks.find(chunk => chunk.type === 'block-end')
+    assert.deepEqual(end.block, { type: 'tool-call', id: 'call_00_tlTFljQJOZmDyMNbv2dE5949', name: 'echo_args', arguments: text })
+    assert.deepEqual(chunks.at(-1).reason, { kind: 'tool-calls' })
+    assert.deepEqual(chunks.at(-2).usage, { inputTokens: 351, outputTokens: 164, reasoningTokens: 83, cacheReadTokens: 0, totalTokens: 515 })
+    assert.deepEqual(warnings, [])
+  } finally {
+    await server.close()
+  }
+})
+
+test('stream translation: tool_call.done without usable arguments falls back to fragments, then {}', async () => {
+  const server = await startServer()
+  try {
+    const profile = makeProfile({ baseURL: server.url })
+    server.handler = async () => ({
+      sse: true,
+      frames: [
+        // a `.done` with no arguments key: the streamed fragments are the join RFC-0002 §3.4 defines
+        { role: 'assistant', event_type: 'delta', content_items: [{ type: 'tool_call.delta', name: 'get_weather', arguments: '{"city":', tool_call_id: 'call_a' }] },
+        { role: 'assistant', event_type: 'delta', content_items: [{ type: 'tool_call.delta', name: '', arguments: '"SF"}', tool_call_id: '' }] },
+        { role: 'assistant', event_type: 'delta', content_items: [{ type: 'tool_call.done', name: 'get_weather', tool_call_id: 'call_a' }] },
+        // nothing at all: an empty object, and a diagnostic instead of silence
+        { role: 'assistant', event_type: 'delta', content_items: [{ type: 'tool_call.delta', name: 'noop', arguments: '', tool_call_id: 'call_b' }] },
+        { role: 'assistant', event_type: 'delta', content_items: [{ type: 'tool_call.done', name: 'noop', arguments: '', tool_call_id: 'call_b' }] },
+        { role: 'assistant', event_type: 'stop', content_items: [], usage_metadata: null, finish_reason: 'tool_call' },
+        '[DONE]',
+      ],
+    })
+    const warnings = []
+    const adapter = makeAdapter(profile, warnings)
+    const chunks = await collect(adapter.stream({
+      provider: 'penguin-go',
+      model: 'deepseek-flash',
+      messages: [{ role: 'user', id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    }))
+    const blocks = chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block)
+    assert.deepEqual(blocks, [
+      { type: 'tool-call', id: 'call_a', name: 'get_weather', arguments: '{"city":"SF"}' },
+      { type: 'tool-call', id: 'call_b', name: 'noop', arguments: '{}' },
+    ])
+    assert.deepEqual(warnings, ['MMSP: tool_call.done carried no arguments; sent an empty object'])
+  } finally {
+    await server.close()
+  }
+})
+
+test('request translation: replayed arguments are JSON text; junk degrades to {} with a warning', async () => {
+  const profile = makeProfile()
+  const warnings = []
+  const replay = async (arguments_) => {
+    const body = await buildWireRequest({
+      provider: 'penguin-go',
+      model: 'deepseek-flash',
+      messages: [
+        { role: 'user', id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] },
+        { role: 'assistant', id: 'a1', source: { kind: 'model' }, content: [{ type: 'tool-call', id: 'call_00_ET_aaaaabbbbbcccccdd_0123', name: 'f', arguments: arguments_ }] },
+        { role: 'tool', id: 't1', source: { kind: 'tool', callId: 'call_00_ET_aaaaabbbbbcccccdd_0123' }, toolCallId: 'call_00_ET_aaaaabbbbbcccccdd_0123', content: [{ type: 'text', text: 'ok' }] },
+      ],
+    }, profile, { warn: message => warnings.push(message) })
+    return body.messages[1].content_items[0].arguments
+  }
+  // the stored text goes out as stored: no parse/serialize, digits and spacing intact
+  const precise = '{"id": 900719925474099312345, "note": "keep   spacing"}'
+  assert.equal(await replay(precise), precise)
+  // MMSP raises InvalidMessageError before the request for anything but an object's JSON text
+  for (const junk of ['', 'not json', '[1,2]', '"text"', '42', '{}{}']) {
+    assert.equal(await replay(junk), '{}', JSON.stringify(junk))
+  }
+  assert.equal(warnings.length, 6)
+  assert.ok(warnings.every(message => message === 'MMSP: stored tool-call arguments are not the JSON text of an object; sent an empty object'))
 })
 
 test('empty stream is EMPTY_RESPONSE; in-band error maps; truncated stream is STREAM_CLOSED', async () => {
