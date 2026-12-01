@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "模型编排器",
+    "description": "主会话 Plan→Execute 双阶段智能切模与原生 Subagent 自动路由，结合 Prompt Cache 成本精算与异常自动升级，在不损失效果的前提下最大化节省 token。"
+  }
+}

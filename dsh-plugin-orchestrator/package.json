@@ -1,0 +1,59 @@
+{
+  "name": "@zhuyeqi/dsh-plugin-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Smart Plan->Execute model orchestrator and native subagent router for DeepSeek Harness with prompt-cache cost accounting.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./state": "./state.js",
+    "./persistence": "./persistence.js",
+    "./triage": "./triage.js",
+    "./cache-guard": "./cache-guard.js",
+    "./plan-gate": "./plan-gate.js",
+    "./workers": "./workers.js",
+    "./router": "./router.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "state.js",
+    "persistence.js",
+    "triage.js",
+    "cache-guard.js",
+    "plan-gate.js",
+    "workers.js",
+    "router.js",
+    "tools.js",
+    "prompts.js",
+    "routes.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.18.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

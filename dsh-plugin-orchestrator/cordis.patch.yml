@@ -1,0 +1,42 @@
+# dsh-plugin-orchestrator cordis.patch.yml
+#
+# Industry-calibrated defaults:
+# - Strict Fail-Closed read-only Plan gate by default (`guarded` available as non-security convenience mode)
+# - Balanced profile: 18% net savings threshold, 10-step execute checkpoint, 2-error fast escalation
+# - Explorer defaults to `off` reasoning effort for fast low-cost read-only research
+# - Managed Worker pool: maxConcurrency=3, 10min idle auto-reap, maxDelegationDepth=2
+
+- insert:
+    - id: orchestrator
+      name: '@zhuyeqi/dsh-plugin-orchestrator'
+      config:
+        enabled: true
+        profile: balanced
+        executorProvider: ''
+        executorModel: ''
+        executorReasoningEffort: low
+        executorFallbacks: []
+        explorerProvider: ''
+        explorerModel: ''
+        explorerReasoningEffort: off
+        plannerReasoningEffort: ''
+        routeSubagents: true
+        overrideExplicitSubagentModel: false
+        triageMode: rules
+        planWritePolicy: strict
+        planAllowedTools: []
+        workerMaxConcurrency: 3
+        workerIdleTtlMs: 600000
+        maxDelegationDepth: 2
+        maxExecuteSteps: 10
+        maxConsecutiveErrors: 2
+        cacheReadDiscount: 0.1
+        cacheWriteMultiplier: 1.0
+        outputInputRatio: 4.0
+        cacheTtlMs: 300000
+        minSwitchSavingsRatio: 0.18
+        allowSameModelEffortDowngrade: true
+        maxSwitchesPerTurn: 2
+        costRatioPlanner: 10
+        costRatioExecutor: 1
+        costRatioExplorer: 0.5
