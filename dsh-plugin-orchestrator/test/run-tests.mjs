@@ -240,13 +240,27 @@ async function runTests() {
     assert.equal(rehydrated.getRecord(key).observedCacheHitRate, 0.8);
     assert.equal(rehydrated.isExecutorReliable(key), false);
 
-    // Permanent configuration errors get a long cooldown instead of the 60s walk-back
+    // Permanent configuration errors trip immediately on 1st failure (30m cooldown)
     const dead = 'dead/model';
-    assert.equal(tracker.recordFailure(dead, 'AUTH', recoveryNow).tripped, false);
-    const authTrip = tracker.recordFailure(dead, 'AUTH', recoveryNow + 1);
+    const authTrip = tracker.recordFailure(dead, 'AUTH', recoveryNow);
     assert.equal(authTrip.tripped, true);
     assert.equal(authTrip.cooldownMs, 1_800_000);
     assert.equal(tracker.canRouteTo(dead, { enabled: true, now: recoveryNow + 5000 }).allowed, false);
+
+    // Account-level QUOTA trips immediately on 1st failure and blocks unseen sibling models on the same provider
+    const quotaTrip = tracker.recordFailure('zai/a', 'QUOTA', recoveryNow);
+    assert.equal(quotaTrip.tripped, true);
+    assert.equal(quotaTrip.cooldownMs, 600_000);
+    assert.equal(tracker.canRouteTo('zai/b', { enabled: true, now: recoveryNow + 5000 }).allowed, false);
+    const rehydratedQuota = createHealthTracker({ initialSnapshot: tracker.serialize(recoveryNow + 5000) });
+    assert.equal(rehydratedQuota.canRouteTo('zai/c', { enabled: true, now: recoveryNow + 6000 }).allowed, false);
+    // After 10m cooldown, a single half-open probe on a sibling model is allowed, then leased
+    const quotaProbeNow = recoveryNow + 600_001;
+    assert.equal(tracker.canRouteTo('zai/b', { enabled: true, now: quotaProbeNow }).isProbe, true);
+    assert.equal(tracker.claimProbe('zai/b', quotaProbeNow), true);
+    assert.equal(tracker.canRouteTo('zai/c', { enabled: true, now: quotaProbeNow + 100 }).allowed, false);
+    tracker.recordSuccess('zai/b', { latencyMs: 300, now: quotaProbeNow + 200 });
+    assert.equal(tracker.canRouteTo('zai/c', { enabled: true, now: quotaProbeNow + 300 }).allowed, true);
 
     // Newly retryable DSH codes are routable through the circuit breaker
     assert.ok(RECOVERABLE_ERROR_CODES.has('EMPTY_RESPONSE'));
@@ -1499,6 +1513,102 @@ async function runTests() {
       },
     });
     assert.equal(repaired.getSession('s-dirty').phase, 'idle');
+  });
+
+  // 15. Lagged first step, manual switch in execute, UNSUPPORTED_REASONING_EFFORT strip, abort codes & idempotent exit
+  await test('Lagged first step preserves execute phase, effort-strip retry avoids 30m ban, abort codes & idempotent exit', async () => {
+    // 1. DSH actual abort & sandbox-unavailable codes without relying on AbortError name
+    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'ToolError', code: 'ABORTED' } }), false);
+    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'ToolError', code: 'ABORTED_BEFORE_DISPATCH' } }), false);
+    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'SandboxError', code: 'SANDBOX_ESCALATION_UNAVAILABLE' } }), false);
+    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'SandboxError', code: 'SANDBOX_ESCALATION_INVALID_ARGUMENT' } }), true);
+
+    // 2. Lagged first step after onExitNativePlan + /status poll keeps phase='execute' & role='executor'
+    const state = createOrchestratorState();
+    const rules = makeRules({
+      executorProvider: 'fast',
+      executorModel: 'flash',
+      executorReasoningEffort: 'high',
+      executorFallbacks: ['backup/mini@low'],
+    });
+    const router = createRouter({
+      state,
+      getRules: () => rules,
+      resolveModelInfo: async () => ({
+        inputModalities: ['text'],
+        context: { contextWindow: 128_000 },
+        reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+      }),
+    });
+    const agent = makeDsh02Agent('s-lag', { provider: 'tx', model: 'kimi-k3.1-pro' });
+    await router.warmConfiguredModels(rules, [agent]);
+    router.onNewUserTurnSync({ agent, nativePlanActive: false });
+    router.onEnterNativePlan({ agent });
+    router.onExitNativePlan({ agent, reason: 'native-plan:approved' });
+    assert.equal(state.getSession('s-lag').phase, 'execute');
+    assert.equal(state.getSession('s-lag').activeTarget.role, 'executor');
+
+    // Simulate lagged step whose baseConfig was captured as Planner before microtask switched model
+    await router.decideRequest({
+      agent,
+      turn: 1,
+      step: 2,
+      baseConfig: { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'high' },
+    });
+    assert.equal(state.getSession('s-lag').phase, 'execute');
+    assert.equal(state.getSession('s-lag').activeTarget.role, 'executor');
+    assert.equal(state.getSession('s-lag').activeTarget.model, 'flash');
+    assert.equal(state.getSession('s-lag').executeSteps, 0);
+
+    // Manual model switch during execute + status snapshot does NOT repair back to idle
+    await router.decideRequest({
+      agent,
+      turn: 1,
+      step: 3,
+      baseConfig: { provider: 'custom', model: 'manual-model' },
+    });
+    assert.equal(state.getSession('s-lag').phase, 'execute');
+
+    // 3. UNSUPPORTED_REASONING_EFFORT retries on SAME model without reasoningEffort & does NOT open circuit
+    const effAgent = makeDsh02Agent('s-eff', { provider: 'tx', model: 'kimi-k3.1-pro' });
+    router.onNewUserTurnSync({ agent: effAgent, nativePlanActive: false });
+    router.onExitNativePlan({ agent: effAgent, reason: 'native-plan:approved' });
+    assert.equal(effAgent.model.current().model, 'flash');
+    assert.equal(effAgent.model.current().reasoningEffort, 'high');
+    router.decideErrorRecovery({
+      agent: effAgent,
+      turn: 1,
+      step: 2,
+      failure: { code: 'UNSUPPORTED_REASONING_EFFORT' },
+    });
+    assert.equal(effAgent.model.current().provider, 'fast');
+    assert.equal(effAgent.model.current().model, 'flash');
+    assert.equal(effAgent.model.current().reasoningEffort, undefined);
+    assert.equal(state.health.peekState('fast/flash'), 'closed');
+    assert.equal(effAgent.followups.length, 1);
+
+    // 4. Idempotent second onExitNativePlan does not re-scan/skip a half-open probe onto fallback
+    const idemState = createOrchestratorState();
+    const idemRouter = createRouter({
+      state: idemState,
+      getRules: () => rules,
+      resolveModelInfo: async () => ({
+        inputModalities: ['text'],
+        context: { contextWindow: 128_000 },
+        reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+      }),
+    });
+    const idemAgent = makeDsh02Agent('s-idem', { provider: 'tx', model: 'kimi-k3.1-pro' });
+    await idemRouter.warmConfiguredModels(rules, [idemAgent]);
+    idemState.health.recordFailure('fast/flash', 'SERVER', 1000);
+    idemState.health.recordFailure('fast/flash', 'SERVER', 2000);
+    const probeNow = 2000 + 60_001;
+    idemRouter.onNewUserTurnSync({ agent: idemAgent, nativePlanActive: true, now: probeNow });
+    const firstExit = idemRouter.onExitNativePlan({ agent: idemAgent, reason: 'step-end', now: probeNow });
+    assert.equal(firstExit.target.model, 'flash');
+    const secondExit = idemRouter.onExitNativePlan({ agent: idemAgent, reason: 'plan-mode', now: probeNow + 10 });
+    assert.equal(secondExit, null);
+    assert.equal(idemAgent.model.current().model, 'flash');
   });
 
   console.log(`\nAll ${passed} orchestrator test suites passed.`);

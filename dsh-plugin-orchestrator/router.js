@@ -572,6 +572,9 @@ export function createRouter({
         skipTrace: !rules.enabled,
       });
     }
+    if (session.nativePlanActive && session.phase === 'plan' && session.activeTarget?.role === 'planner') {
+      return null;
+    }
     const planEffort = rules.plannerReasoningEffort || 'auto-high';
     const outcome = applyPlannerOutcome(agent, session, baseline, rules, {
       reason,
@@ -615,6 +618,10 @@ export function createRouter({
         now,
         skipTrace: !rules.enabled,
       });
+    }
+
+    if (!session.nativePlanActive && session.phase === 'execute' && session.activeTarget?.role === 'executor') {
+      return null;
     }
 
     const candidates = buildCandidates('executor', rules);
@@ -755,9 +762,6 @@ export function createRouter({
       });
     }
 
-    if (session.phase === 'execute' && session.executeSteps > 0) {
-      recordExecuteRunOutcome(session, { reworked: false, now });
-    }
     state.onNewUserTurn(agent.id, { nativePlanActive });
 
     if (nativePlanActive) {
@@ -778,7 +782,8 @@ export function createRouter({
   }
 
   /**
-   * Step-end transition handler: executes BEFORE the next step's `preStep()` calls `agent.model.current()`.
+   * Step-end transition handler: runs in a microtask after `step/end` publishes;
+   * mid-turn switches land one step later.
    * Strictly deterministic event transitions:
    *   1. Pending native `/plan` transitions (enter -> strong Planner; Approve exit -> Executor)
    *   2. Hold strong Planner while inside `/plan`
@@ -1023,6 +1028,21 @@ export function createRouter({
 
     if (typeof agent?.model?.select === 'function') {
       const actualTarget = toSelectionObject(baseConfig) || session.activeTarget || session.baselineTarget;
+      // Deferred microtask switches land after the current step already captured
+      // the previous Planner selection; do not clobber `activeTarget` back to
+      // Planner or count that lagged Planner step as an execute step.
+      if (
+        !session.isSubagent
+        && session.phase === 'execute'
+        && session.activeTarget?.role === 'executor'
+        && session.baselineTarget
+        && actualTarget
+        && sameTarget(actualTarget, session.baselineTarget)
+        && !sameTarget(session.activeTarget, actualTarget)
+      ) {
+        return baseConfig;
+      }
+
       let role = 'planner';
       if (session.activeTarget && sameTarget(session.activeTarget, actualTarget)) {
         role = session.activeTarget.role || 'planner';
@@ -1093,6 +1113,43 @@ export function createRouter({
       : '';
     const code = typeof failure?.code === 'string' ? failure.code : '';
     const isRecoverable = !code || RECOVERABLE_ERROR_CODES.has(code);
+
+    // Unsupported effort is a parameter mismatch, not a broken model: retry on
+    // the SAME model without `reasoningEffort` instead of opening a circuit breaker.
+    if (code === 'UNSUPPORTED_REASONING_EFFORT' && activeTarget?.provider && activeTarget?.model && activeTarget?.reasoningEffort) {
+      if (session.locked) return undefined;
+      const stepKey = `${turn}:${step}`;
+      if (session.lastStepKey !== stepKey) {
+        session.lastStepKey = stepKey;
+        session.stepRetryCount = 0;
+      }
+      if (session.stepRetryCount >= 2 || (session.fallbackAttemptsThisTurn || 0) >= 4) {
+        return undefined;
+      }
+      session.stepRetryCount += 1;
+      session.fallbackAttemptsThisTurn = (session.fallbackAttemptsThisTurn || 0) + 1;
+
+      const stripped = { provider: activeTarget.provider, model: activeTarget.model };
+      const hasPreStepSelect = typeof agent?.model?.select === 'function';
+      if (hasPreStepSelect) {
+        const { error } = tryApplySelection(agent, session, stripped, { reason: 'fallback:strip-unsupported-effort' });
+        if (error) return undefined;
+      }
+      const keptRole = activeTarget.role || (session.phase === 'execute' ? 'executor' : 'planner');
+      recordDecision(session, {
+        role: keptRole,
+        target: stripped,
+        reason: 'fallback:strip-unsupported-effort',
+        action: 'fallback-retry',
+        now,
+      });
+      session._tracedSelectionTrigger = 'fallback';
+      if (hasPreStepSelect) {
+        triggerModernFallbackTurn(agent, code, `${stripped.provider}/${stripped.model}`);
+        return undefined;
+      }
+      return { kind: 'retry' };
+    }
 
     // Always record telemetry in Health Ledger (even if session is locked or active role is planner)
     if (failedKey && isRecoverable) {

@@ -1014,7 +1014,9 @@ window.__ModuleLoader__.load({
               title: sess === null
                 ? t('dockSessionUnknown')
                 : locked ? t('dockUnlockTitle') : t('dockLockTitle'),
-              'aria-label': locked ? t('dockUnlockTitle') : t('dockLockTitle'),
+              'aria-label': sess === null
+                ? t('dockSessionUnknown')
+                : locked ? t('dockUnlockTitle') : t('dockLockTitle'),
               onClick: () => {
                 if (sess === null) return;
                 void statusStore.toggleLock(sessionId, !locked);

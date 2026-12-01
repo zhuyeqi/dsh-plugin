@@ -2,7 +2,7 @@
 #
 # Lean DSH 0.2.x model/effort/health control-plane defaults:
 # - Deeply integrates with DSH native `/plan` (`planMode` + `plan/mode`)
-# - Step-level Adaptive Effort (`auto-low` / `auto-high` / streak & error scaling) to protect KV cache
+# - Deterministic effort scaling (`/plan` strong effort -> configured Executor effort -> +1 tier on tool error)
 # - Telemetry-driven Circuit Breaker & Self-Tuning fallback recovery
 # - Native subagent auto-routing (Explorer `off` for read-only, Executor for edits)
 

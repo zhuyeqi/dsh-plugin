@@ -48,7 +48,6 @@ export const PERMANENT_CONFIG_CODES = new Set([
   'INVALID_CREDENTIAL',
   'MISSING_CREDENTIAL',
   'UNKNOWN_MODEL',
-  'UNSUPPORTED_REASONING_EFFORT',
   'NO_ADAPTER',
   'MODEL_UNSUPPORTED',
 ]);
@@ -135,11 +134,18 @@ function updateEma(prev, sample, alpha = EMA_ALPHA) {
   return prev * (1 - alpha) + sample * alpha;
 }
 
+function extractProvider(modelKey) {
+  if (typeof modelKey !== 'string') return '';
+  const idx = modelKey.indexOf('/');
+  return idx > 0 ? modelKey.slice(0, idx) : '';
+}
+
 /**
  * Create an isolated, serializable health & circuit-breaker tracker.
  */
 export function createHealthTracker({ initialSnapshot = null, onChange = undefined } = {}) {
   const records = new Map();
+  const providerCooldowns = new Map();
 
   function notify() {
     if (typeof onChange === 'function') onChange();
@@ -148,7 +154,20 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
   if (initialSnapshot && typeof initialSnapshot === 'object') {
     for (const [key, raw] of Object.entries(initialSnapshot)) {
       const hydrated = hydrateRecord(key, raw);
-      if (hydrated) records.set(key, hydrated);
+      if (hydrated) {
+        records.set(key, hydrated);
+        if (ACCOUNT_LEVEL_ERROR_CODES.has(hydrated.lastErrorCode) && hydrated.openUntil > 0) {
+          const provider = extractProvider(key);
+          const existing = provider ? providerCooldowns.get(provider) : undefined;
+          if (provider && (!existing || hydrated.openUntil > existing.openUntil)) {
+            providerCooldowns.set(provider, {
+              openUntil: hydrated.openUntil,
+              probeLeaseUntil: 0,
+              lastErrorCode: hydrated.lastErrorCode,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -180,6 +199,27 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
     if (!enabled || !modelKey) {
       return { allowed: true, state: 'closed', isProbe: false };
     }
+    const provider = extractProvider(modelKey);
+    const pRec = provider ? providerCooldowns.get(provider) : undefined;
+    if (pRec && pRec.openUntil > 0) {
+      if (pRec.openUntil > now) {
+        return {
+          allowed: false,
+          state: 'open',
+          isProbe: false,
+          retryAfterMs: pRec.openUntil - now,
+        };
+      }
+      if (pRec.probeLeaseUntil > now) {
+        return {
+          allowed: false,
+          state: 'half-open',
+          isProbe: false,
+          retryAfterMs: pRec.probeLeaseUntil - now,
+        };
+      }
+      return { allowed: true, state: 'half-open', isProbe: true };
+    }
     const rec = records.get(modelKey);
     if (!rec || rec.openUntil <= 0) {
       return { allowed: true, state: 'closed', isProbe: false };
@@ -205,12 +245,19 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
   }
 
   function claimProbe(modelKey, now = Date.now()) {
-    const rec = modelKey ? records.get(modelKey) : undefined;
-    if (!rec || rec.openUntil <= 0 || rec.openUntil > now || rec.probeLeaseUntil > now) {
-      return false;
+    let claimed = false;
+    const provider = extractProvider(modelKey);
+    const pRec = provider ? providerCooldowns.get(provider) : undefined;
+    if (pRec && pRec.openUntil > 0 && pRec.openUntil <= now && pRec.probeLeaseUntil <= now) {
+      pRec.probeLeaseUntil = now + PROBE_LOCK_MS;
+      claimed = true;
     }
-    rec.probeLeaseUntil = now + PROBE_LOCK_MS;
-    return true;
+    const rec = modelKey ? records.get(modelKey) : undefined;
+    if (rec && rec.openUntil > 0 && rec.openUntil <= now && rec.probeLeaseUntil <= now) {
+      rec.probeLeaseUntil = now + PROBE_LOCK_MS;
+      claimed = true;
+    }
+    return claimed;
   }
 
   /**
@@ -219,15 +266,26 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
    * cannot be probed again until the lease expires.
    */
   function releaseProbe(modelKey) {
+    let released = false;
+    const provider = extractProvider(modelKey);
+    const pRec = provider ? providerCooldowns.get(provider) : undefined;
+    if (pRec && pRec.probeLeaseUntil > 0) {
+      pRec.probeLeaseUntil = 0;
+      released = true;
+    }
     const rec = modelKey ? records.get(modelKey) : undefined;
-    if (!rec || rec.probeLeaseUntil <= 0) return false;
-    rec.probeLeaseUntil = 0;
-    notify();
-    return true;
+    if (rec && rec.probeLeaseUntil > 0) {
+      rec.probeLeaseUntil = 0;
+      released = true;
+    }
+    if (released) notify();
+    return released;
   }
 
   function recordSuccess(modelKey, { latencyMs = 0, inputTokens = 0, cachedTokens = 0, now = Date.now() } = {}) {
     if (!modelKey) return;
+    const provider = extractProvider(modelKey);
+    if (provider) providerCooldowns.delete(provider);
     const rec = getOrCreateRecord(modelKey, now);
     rec.consecutiveFailures = 0;
     rec.openUntil = 0;
@@ -268,7 +326,11 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
     rec.lastErrorAt = now;
     rec.lastUpdatedAt = now;
 
+    const isPermanent = PERMANENT_CONFIG_CODES.has(errorCode);
+    const isAccountLevel = ACCOUNT_LEVEL_ERROR_CODES.has(errorCode);
     const shouldTrip = wasHalfOpen
+      || isPermanent
+      || isAccountLevel
       || rec.consecutiveFailures >= 2
       || rec.recentFailureTimestamps.length >= 3;
 
@@ -276,17 +338,32 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
     let cooldownMs = 0;
     if (shouldTrip) {
       const mult = Math.min(4, 2 ** Math.min(2, rec.tripCount));
-      if (PERMANENT_CONFIG_CODES.has(errorCode)) {
+      if (isPermanent) {
         // Configuration errors do not heal by themselves; hide the route for long.
         cooldownMs = PERMANENT_COOLDOWN_MS;
-      } else if (ACCOUNT_LEVEL_ERROR_CODES.has(errorCode)) {
-        // Account-scoped: every model behind the account fails alike.
+      } else if (isAccountLevel) {
+        // Account-scoped: cool down every model behind the same provider prefix.
         cooldownMs = ACCOUNT_COOLDOWN_MS;
+        const provider = extractProvider(modelKey);
+        if (provider) {
+          providerCooldowns.set(provider, {
+            openUntil: now + cooldownMs,
+            probeLeaseUntil: 0,
+            lastErrorCode: errorCode,
+          });
+          const prefix = `${provider}/`;
+          for (const other of records.values()) {
+            if (other.modelKey.startsWith(prefix)) {
+              other.openUntil = Math.max(other.openUntil, now + cooldownMs);
+              other.probeLeaseUntil = 0;
+            }
+          }
+        }
       } else {
         const baseMs = errorCode === 'RATE_LIMIT' ? 90_000 : 60_000;
         cooldownMs = Math.min(MAX_COOLDOWN_MS, baseMs * mult);
       }
-      rec.openUntil = now + cooldownMs;
+      rec.openUntil = Math.max(rec.openUntil, now + cooldownMs);
       rec.tripCount += 1;
       tripped = true;
     }
@@ -364,6 +441,7 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
   }
 
   function resetHealth() {
+    providerCooldowns.clear();
     for (const rec of records.values()) {
       rec.consecutiveFailures = 0;
       rec.recentFailureTimestamps = [];

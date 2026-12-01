@@ -112,8 +112,9 @@ const HUMAN_DECISION_RESULT_CODES = new Set([
   'APPROVAL_UNAVAILABLE',
   'SANDBOX_ESCALATION_REJECTED',
   'SANDBOX_ESCALATION_CANCELLED',
-  'TOOL_ABORTED',
-  'TOOL_ABORTED_BEFORE_DISPATCH',
+  'SANDBOX_ESCALATION_UNAVAILABLE',
+  'ABORTED',
+  'ABORTED_BEFORE_DISPATCH',
   'FS_SANDBOX_DENIED',
 ]);
 
@@ -235,15 +236,6 @@ export function apply(ctx, config) {
     if (!sid) return;
     const liveAgent = getLiveAgent(sid);
     if (!liveAgent || liveAgent.session?.header?.origin === 'subagent') return;
-    // `execute` always carries an executor target; a planner target there is the
-    // fingerprint of an old /plan exit that committed the phase before
-    // `model.select()` threw. Repair it instead of trusting a phase the model
-    // never matched.
-    const session = state.getSession(sid);
-    if (session && session.phase === 'execute' && session.activeTarget?.role === 'planner') {
-      state.exitNativePlan(sid, { switched: false, reason: 'repair:planner-target-in-execute' });
-      ctx.logger.warn(`orchestrator: repaired inconsistent session ${sid} (execute phase with planner target)`);
-    }
     try {
       const pm = ctx.get('planMode');
       if (!pm || typeof pm.get !== 'function') return;
