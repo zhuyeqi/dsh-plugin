@@ -1,65 +1,155 @@
 # dsh-plugin
 
-DeepSeek Harness 插件集合。
+DeepSeek Harness（DSH）社区插件集合，包含密钥出站安全守卫、原生 MMSP 协议适配器、A 股行情与日常喝水提醒等独立插件包，支持按需单个安装。
 
-## 插件
+## 插件列表
+
+| 插件 | 包名 | 版本 | 简介 | 文档 |
+|---|---|---|---|---|
+| `dsh-plugin-key-guard` | `@zhuyeqi/dsh-plugin-key-guard` | `0.5.1` | 密钥安全守卫：出站自动脱敏、入站本地还原，真实 Key 不出本机 | [README](./dsh-plugin-key-guard/README.md) |
+| `dsh-plugin-llm-mmsp` | `@zhuyeqi/dsh-plugin-llm-mmsp` | `0.1.0` | 原生 MMSP LLM 适配器：直连 MMSP 服务端，无需本地桥接代理 | [README](./dsh-plugin-llm-mmsp/README.md) |
+| `dsh-plugin-quote-cn` | `@zhuyeqi/dsh-plugin-quote-cn` | `0.2.0` | A 股行情：设置页自选/指数/分时/K 线 + 模型行情工具 | [README](./dsh-plugin-quote-cn/README.md) |
+| `dsh-plugin-water-reminder` | `@zhuyeqi/dsh-plugin-water-reminder` | `1.0.1` | 喝水提醒：输入框下方饮水进度条与定时浮层提醒 | [README](./dsh-plugin-water-reminder/README.md) |
+
+## 快速开始
+
+### 从 GitHub 安装
+
+构建类插件已在仓库内包含预构建的 `lib/` 产物，可直接通过 GitHub 安装：
+
+```bash
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/<插件目录>
+# 例如：
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-key-guard
+```
+
+### 本地目录安装
+
+推荐用于本地修改与调试。目录形式安装会生成 `link:` 软链直指本仓库（请勿使用 `file:` 方式安装快照）：
+
+```bash
+git clone https://github.com/zhuyeqi/dsh-plugin.git
+cd dsh-plugin
+dsh plugin --profile web add ./<插件目录>
+```
+
+### 验证与生效
+
+```bash
+dsh --profile web --dump-config
+```
+
+确认目标插件已出现在输出配置中后，重启 `dsh web` 即可生效。
+
+### 卸载
+
+```bash
+dsh plugin --profile web remove @zhuyeqi/<插件目录名>
+```
+
+## 插件详情
+
+### dsh-plugin-key-guard
+
+密钥安全插件：挂在 Host 的 `llm/stream` waterfall 上包裹本进程内每一次模型调用（含子代理、压缩、标题生成与重试），出站自动脱敏、入站本地还原，真实密钥永远不会离开本机。
+
+- **出站脱敏与入站还原**：将请求中的 AI/大模型 API Key 替换为 `<<DSHKEY#n>>` 占位符，系统提示自动注入占位符使用说明；模型回复（正文、思考、工具参数，含流式 delta 拆分）在本地还原为真实密钥。
+- **防探测与只读保护**：DSH 深冻结请求对象，插件以脱敏副本重入 `llm.stream()`（无递归，其余中间件正常参与）；仅还原当次请求出站出现过的编号，防提示注入探测；支持切换为永久遮蔽的 `redact` 模式（`<<REDACTED>>`）。
+- **零配置 + 热更新规则**：内置 10 类常见密钥格式（`sk-`、`sk-ant-`、`AKIA`、`AIza`、GitHub、Slack、GitLab、HuggingFace、Replicate 等），并在「设置 → 密钥守卫」支持免重启热更新自定义正则与 secret 语义精确密钥（保存后不回显）。
+- **全出口守卫（v0.4.0）与热路径优化（v0.5.1）**：覆盖 `globalThis.fetch`、`node:http(s)`、思维链翻译及工具 URL 守卫（环回与内网豁免，请求头不脱敏）；通过前缀预筛、预编译顺序检测器与冻结消息 `WeakMap` 缓存降低常规上下文开销。
+
+安装：
+
+```bash
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-key-guard
+```
+
+详见 [dsh-plugin-key-guard/README.md](./dsh-plugin-key-guard/README.md)。
+
+### dsh-plugin-llm-mmsp
+
+MMSP（Model Message Stream Protocol）原生 LLM 适配器：实现 MMSP `LlmAdapter` 并通过 `registerAdapter` 注册，使 DSH 的会话、子代理、工具调用与 thinking 直接运行在 MMSP 服务端（`POST {base}/stream` + SSE UniEvent、`GET {base}/models`），无需额外运行 `mmsp-bridge` 等 OpenAI 兼容代理。
+
+- **开箱预置路由**：`cordis.patch.yml` 自带 `penguin-go` 路由预配置（`baseURL: https://go.penguin.ooo/api/v1`，凭据读 `MMSP_API_KEY`），可在模型设置页直接修改或删除。
+- **完整协议对齐**：映射 `system`/`developer` 到 `config.system_prompt`、role `tool` 到 `tool_result.done`；透传 MMSP 0.5.9+ JSON 文本 `tool_call.done.arguments`；自动重映射越界工具调用 id；纠偏工具调用后的 `finish_reason` 为 `tool-calls`；支持 SSE keep-alive 看门狗喂狗与统一错误分类。
+- **自包含打包**：依赖经 `tsdown` 打包进 `lib/index.js`，无需运行时外部 `node_modules`。
+
+安装：
+
+```bash
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-llm-mmsp
+```
+
+详见 [dsh-plugin-llm-mmsp/README.md](./dsh-plugin-llm-mmsp/README.md)。
 
 ### dsh-plugin-quote-cn
 
-A 股行情插件：侧边栏自选盯盘（自选/指数/分时/K线/sparkline/衍生指标/拖拽排序）+ 模型工具（quote_get / quote_search / quote_kline）。
+A 股行情插件：提供设置页「行情」自选盯盘面板与模型可调用的行情工具，已适配 DSH 0.2.x 运行时。
+
+- **设置页「行情」面板**：顶部常驻上证指数 / 深证成指 / 创业板指轮询刷新；支持按代码或名称实时搜索加入自选，展示现价、涨跌额、涨跌幅、30 日迷你走势、拖拽排序，点击可展开当日分时图、衍生指标与详情网格。
+- **模型工具**：内置 `quote_get`（实时快照）、`quote_search`（名称搜索）与 `quote_kline`（K 线）。
+- **多源自动降级**：默认使用腾讯行情，按「腾讯 → 东财 → 新浪」自动降级切换，并预留付费源 `premium` 适配器配置。
 
 安装：
 
 ```bash
 dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-quote-cn
-# 或本地（目录形式 → link: 软链本仓库，改码重启即生效；勿用 file: 快照）
-dsh plugin --profile web add ./dsh-plugin-quote-cn
 ```
 
 详见 [dsh-plugin-quote-cn/README.md](./dsh-plugin-quote-cn/README.md)。
 
-### dsh-plugin-brand
-
-可配置的侧边栏品牌名插件：`brand` settings namespace + Settings → General 编辑行，修改即时生效，持久化在 `~/.dsh/settings.yaml`。安装方式同上（`add ./dsh-plugin-brand`）。
-
 ### dsh-plugin-water-reminder
 
-喝水提醒：输入框下方常驻条显示今日杯数/目标/进度与下次提醒倒计时（`+一杯`、`暂停`），到点在右下角浮层弹出提醒卡片（`喝好了 +1` / `5 分钟后再提醒` / 关闭）；杯数按日期存 `localStorage`，跨天归零。安装方式同上（`add ./dsh-plugin-water-reminder`）。
+喝水提醒 Web UI 插件：轻量级定时饮水追踪与桌面提醒。
+
+- **常驻进度条与浮层提醒**：在输入框下方展示今日杯数 / 目标杯数、进度条与下次提醒倒计时，支持快捷 `+一杯` 与 `暂停/继续`；到点在右下角弹出提醒卡片（`喝好了 +1` / `5 分钟后再提醒` / 关闭），后台标签页可联动浏览器系统通知。
+- **按日持久化**：状态保存在 `localStorage`（`water-reminder.v1`），按日期自动归零；默认提醒间隔 45 分钟、每日目标 8 杯。
+
+安装：
+
+```bash
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-water-reminder
+```
 
 详见 [dsh-plugin-water-reminder/README.md](./dsh-plugin-water-reminder/README.md)。
 
-### dsh-plugin-llm-mmsp
+## 仓库结构
 
-MMSP（Model Message Stream Protocol）**原生 LLM 适配器**：实现一个 MMSP `LlmAdapter` 并 `registerAdapter` 注册，让 DSH 的会话/子代理/工具调用/thinking 直接跑在 MMSP 服务器上（`POST {base}/stream` + SSE UniEvent），不再需要 `mmsp-bridge` 这类本地 OpenAI 兼容代理。
+```text
+.
+├── dsh-plugin-key-guard/       # 密钥出站脱敏与本地还原插件
+├── dsh-plugin-llm-mmsp/        # MMSP 原生 LLM 适配器插件
+├── dsh-plugin-quote-cn/        # A 股行情插件（含构建源码与预构建产物）
+├── dsh-plugin-water-reminder/  # 喝水提醒插件
+├── docs/
+│   └── TROUBLESHOOTING.md      # 安装、加载与调试故障排查指南
+└── README.md
+```
 
-- 自带 `penguin-go` 路由预配置（`baseURL: https://go.penguin.ooo/api/v1`），凭据用 `MMSP_API_KEY`；模型设置页可改 provider/模型列表，无需重启。
-- 协议映射按 mmsp-bridge 实测行为移植：system → `config.system_prompt`、role `tool` → `tool_result.done`、工具 id 越界自动重映射、`finish_reason` 在工具调用后纠偏为 `tool-calls`、keep-alive 注释喂空闲看门狗、错误码统一归一。
-- 依赖（`@deepseek-ai/*`）经 tsdown 全部打进 `lib/index.js`，`node_modules/` 不入库。
+## 本地开发与测试
 
-安装方式同上（`add ./dsh-plugin-llm-mmsp`，目录形式 → `link:` 软链）。详见 [dsh-plugin-llm-mmsp/README.md](./dsh-plugin-llm-mmsp/README.md)。
+- **纯 JS 插件**（`dsh-plugin-key-guard`、`dsh-plugin-water-reminder`）：无需构建步骤，目录安装后修改源码并重启 `dsh web` 即可生效。
+- **需要构建的插件**（`dsh-plugin-quote-cn`、`dsh-plugin-llm-mmsp`）：修改 `src/` 后需重新打包生成 `lib/` 再重启 `dsh web`：
+  - `dsh-plugin-quote-cn`：`pnpm install && pnpm run bundle`（或 `pnpm run watch` 实时重编）
+  - `dsh-plugin-llm-mmsp`：`pnpm install && pnpm run bundle`
 
-### dsh-plugin-key-guard
+运行测试：
 
-密钥安全插件：挂在 `llm/stream` waterfall 上包裹**每一次模型调用**——出站请求中的 AI/大模型 Key 自动替换为 `<<DSHKEY#n>>` 占位符，模型返回使用时（正文/思考/工具参数，含被流式 delta 拆开的）在本地还原为真实密钥，**真实 Key 永远不会到达模型服务商**。
+```bash
+# dsh-plugin-key-guard
+cd dsh-plugin-key-guard
+node smoke.mjs
+node smoke-egress.mjs
 
-- 内置 10 类常见格式（`sk-`/`sk-ant-`/`AKIA`/`AIza`/GitHub/Slack/GitLab/HF/Replicate），零配置开箱即用；设置页可追加自定义正则与精确密钥（secret 语义，保存后不回显），全部免重启热生效。
-- DSH 深冻结请求对象，插件用"脱敏副本重入 `llm.stream()`"绕过（无递归，其余中间件照常参与新流）；只还原本次请求出现过的编号，注入指令猜 id 套不出没见过的 key。
-- 系统提示自动注入占位符说明，模型直接原样引用占位符即可，不会停下来追问密钥内容。
-- `redact` 模式可切换为永久遮蔽（`<<REDACTED>>`，永不还原）。
-
-安装方式同上（`add ./dsh-plugin-key-guard`）。详见 [dsh-plugin-key-guard/README.md](./dsh-plugin-key-guard/README.md)。
+# dsh-plugin-llm-mmsp
+cd dsh-plugin-llm-mmsp
+node test/run-tests.mjs
+```
 
 ## 故障排查
 
-dsh 插件出问题，先定位故障层，再对症：**解析层**（node_modules 里有没有/新不新）→ **组合层**（entry 树是否正确叠出）→ **加载层**（fiber 卡 PENDING/FAILED）→ **缓存层**（代码改了没生效）。`dsh --profile web --dump-config` 一条命令排掉前两层，值得作为第一反应。
+安装失败、插件未加载、修改未生效或需要了解 `link:` 与 `file:` 区别，请参阅 [故障排查指南](./docs/TROUBLESHOOTING.md)。
 
-| 症状 | 根因 | 修复 |
-|---|---|---|
-| 启动报 `Cannot find package '<旧包名>'` | profile `node_modules` 里是改名/重打包前的旧快照，其 `cordis.patch.yml` 仍按旧包名插 loader entry | 删 `node_modules/<scope>/` 后在 profile 重跑 `pnpm install`；根治见下条 |
-| 改了代码重启也无效，或重装才能生效 | 用了 `file:` 安装（拷贝快照，不跟随源码） | 改用目录安装生成 `link:` 软链：`dsh plugin --profile web add <目录>` |
-| 启动时报 bundle 解析失败（cannot resolve 一类错误） | bundle 声明了 `link:` 但目录不存在，或声明后没跑 install | 先建目录（含 `package.json` + `dsh.bundle` 声明）再 add；补跑 `pnpm install` |
-| 插件装了但"什么都没发生" | fiber 停在 PENDING：`inject` 声明的服务无人提供 | 枚举 `ctx.registry` 查 fiber 状态，补齐服务提供方或去掉 inject |
-| 代码改动只有部分生效（配置热了、代码没热） | web 端热重载只覆盖配置层（`cordis.patch.yml` 重组），代码受 ESM 模块缓存影响 | 属已知限制：热加载新装插件走 profile `cordis.patch.yml` 的 `insert`；改代码仍需重启 |
+## 许可证
 
-加新插件的最小闭环：**建目录 → `dsh plugin --profile web add <目录>` → `--dump-config` 体检 → 重启 `dsh web`**。
-
+MIT（具体以各插件目录下的 `package.json` 声明为准）。
