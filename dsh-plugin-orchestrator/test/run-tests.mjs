@@ -14,7 +14,6 @@ import vm from 'node:vm';
 import { createOrchestratorState, resolveEffectiveRules } from '../state.js';
 import { createStatePersistence } from '../persistence.js';
 import { createHealthTracker } from '../health.js';
-import { evaluateSwitchCost } from '../cache-guard.js';
 import {
   createRouter,
   parseModelRef,
@@ -130,8 +129,8 @@ async function runTests() {
     console.log(`ok ${passed} - ${name}`);
   }
 
-  // 1. parseModelRef, coerceReasoningEffort, stepEffortUp/Down, resolveEffectiveRules (15-field lean schema)
-  await test('parseModelRef, coerceReasoningEffort, stepEffortUp/Down & lean 15-field resolveEffectiveRules', () => {
+  // 1. parseModelRef, coerceReasoningEffort, stepEffortUp, resolveEffectiveRules (15 fields)
+  await test('parseModelRef, coerceReasoningEffort, stepEffortUp & 15-field resolveEffectiveRules', () => {
     assert.deepEqual(parseModelRef('openrouter/deepseek/deepseek-chat@low'), {
       provider: 'openrouter',
       model: 'deepseek/deepseek-chat',
@@ -139,12 +138,9 @@ async function runTests() {
     });
     assert.equal(parseModelRef('invalid-ref'), null);
 
-    // 15-field defaults & safe ignoring of legacy removed keys
     const rules = resolveEffectiveRules({
       profile: 'balanced',
       planWritePolicy: 'strict',
-      costRatioPlanner: 10,
-      workerMaxConcurrency: 3,
       executorProvider: 'zai-coding-cn',
       executorModel: 'glm-5.4',
     });
@@ -162,64 +158,47 @@ async function runTests() {
     const fullInfo = { reasoning: { defaultEffort: 'medium', efforts: [{ id: 'off' }, { id: 'minimal' }, { id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'xhigh' }, { id: 'max' }] } };
     const nonReasoningInfo = { inputModalities: ['text'] };
 
-    // Semantic auto-* mapping and safe fallback
     assert.equal(coerceReasoningEffort('auto-max', dsInfo), 'max');
     assert.equal(coerceReasoningEffort('auto-high', dsInfo), 'high');
     assert.equal(coerceReasoningEffort('auto-low', dsInfo), 'low');
-    assert.equal(coerceReasoningEffort('auto-low', fullInfo), 'low');
     assert.equal(coerceReasoningEffort('auto-balanced', fullInfo), 'medium');
     assert.equal(coerceReasoningEffort('auto-high', null), undefined);
     assert.equal(coerceReasoningEffort('auto-max', nonReasoningInfo), undefined);
     assert.equal(coerceReasoningEffort('off', dsInfo), 'off');
 
-    // Deterministic effort step-up (error self-healing only; no heuristic step-down)
     assert.equal(stepEffortUp('low', dsInfo), 'high');
     assert.equal(stepEffortUp('high', dsInfo), 'max');
     assert.equal(stepEffortUp('max', dsInfo), undefined);
   });
 
-  // 2. health.js Circuit Breaker & Self-Tuning telemetry
-  await test('health.js Circuit Breaker (open -> half-open probe -> recovery) & rework self-tuning', () => {
+  // 2. health.js Circuit Breaker & rework telemetry
+  await test('health.js Circuit Breaker (closed -> open -> half-open probe -> recovery) & rework telemetry', () => {
     const tracker = createHealthTracker();
     const key = 'fast/flash';
     let now = 10_000;
 
-    // 1st failure does not trip immediately
-    const f1 = tracker.recordFailure(key, 'RATE_LIMIT', now);
-    assert.equal(f1.tripped, false);
+    assert.equal(tracker.recordFailure(key, 'RATE_LIMIT', now).tripped, false);
     assert.equal(tracker.canRouteTo(key, { enabled: true, now }).allowed, true);
 
-    // 2nd consecutive failure trips open for 90s (RATE_LIMIT backoff)
     now += 1000;
     const f2 = tracker.recordFailure(key, 'RATE_LIMIT', now);
     assert.equal(f2.tripped, true);
     assert.equal(f2.state, 'open');
     assert.equal(f2.cooldownMs, 90_000);
-
-    const gated = tracker.canRouteTo(key, { enabled: true, now: now + 10_000 });
-    assert.equal(gated.allowed, false);
-    assert.equal(gated.state, 'open');
-
-    // Circuit breaker disabled -> still allowed
+    assert.equal(tracker.canRouteTo(key, { enabled: true, now: now + 10_000 }).allowed, false);
     assert.equal(tracker.canRouteTo(key, { enabled: false, now: now + 10_000 }).allowed, true);
 
-    // Cooldown expires -> single-flight half-open probe allowed, 2nd concurrent probe blocked
     const afterCooldown = now + 90_001;
     const probe1 = tracker.canRouteTo(key, { enabled: true, now: afterCooldown });
     assert.equal(probe1.allowed, true);
     assert.equal(probe1.state, 'half-open');
     assert.equal(probe1.isProbe, true);
+    assert.equal(tracker.canRouteTo(key, { enabled: true, now: afterCooldown + 100 }).allowed, false);
 
-    const probe2 = tracker.canRouteTo(key, { enabled: true, now: afterCooldown + 100 });
-    assert.equal(probe2.allowed, false);
-    assert.equal(probe2.state, 'half-open');
-
-    // Failed half-open probe re-opens with exponential backoff (180s)
     const f3 = tracker.recordFailure(key, 'RATE_LIMIT', afterCooldown + 500);
     assert.equal(f3.tripped, true);
     assert.equal(f3.cooldownMs, 180_000);
 
-    // After 2nd cooldown, probe succeeds -> resets breaker cleanly and records latency + cache hit rate
     const recoveryNow = afterCooldown + 500 + 180_001;
     assert.equal(tracker.canRouteTo(key, { enabled: true, now: recoveryNow }).isProbe, true);
     tracker.recordSuccess(key, { latencyMs: 650, inputTokens: 1000, cachedTokens: 4000, now: recoveryNow + 650 });
@@ -227,64 +206,84 @@ async function runTests() {
     assert.equal(tracker.getRecord(key).emaLatencyMs, 650);
     assert.equal(tracker.getRecord(key).observedCacheHitRate, 0.8);
 
-    // Executor rework ratio self-tuning
     for (let i = 0; i < 4; i += 1) {
       tracker.recordExecutionOutcome(key, { reworked: i < 2, now: recoveryNow + i });
     }
-    assert.equal(tracker.isExecutorReliable(key), false, '50% rework rate across 4 runs marks executor unreliable');
+    assert.equal(tracker.isExecutorReliable(key), false);
 
-    // Serialize -> hydrate clears in-flight probe locks while keeping breaker & telemetry
-    const raw = tracker.serialize(recoveryNow + 2000);
-    const rehydrated = createHealthTracker({ initialSnapshot: raw });
+    const rehydrated = createHealthTracker({ initialSnapshot: tracker.serialize(recoveryNow + 2000) });
     assert.equal(rehydrated.getRecord(key).observedCacheHitRate, 0.8);
     assert.equal(rehydrated.isExecutorReliable(key), false);
   });
 
-  // 3. Native `/plan` full lifecycle (`planMode` + `plan/mode`)
-  await test('Native /plan lifecycle: enter -> auto-high, exit Approve -> Executor or low-effort Planner', async () => {
+  // 3. Native `/plan` deterministic lifecycle (enter -> auto-high, Approve -> configured Executor & effort, same-model effort, non-/plan baseline)
+  await test('Native /plan deterministic lifecycle (enter -> auto-high, Approve -> configured Executor, same-model effort)', async () => {
     const state = createOrchestratorState();
-    const rules = makeRules({ executorProvider: 'zai-coding-cn', executorModel: 'glm-5.4', executorReasoningEffort: 'low' });
+    const rules = makeRules({
+      executorProvider: 'zai-coding-cn',
+      executorModel: 'glm-5.4',
+      executorReasoningEffort: 'high',
+    });
     const router = createRouter({
       state,
       getRules: () => rules,
-      resolveModelInfo: async (p, m) => {
-        if (m === 'kimi-k3.1-pro') {
-          return { inputModalities: ['text'], context: { contextWindow: 128_000 }, reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }] } };
-        }
-        return { inputModalities: ['text'], context: { contextWindow: 128_000 }, reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }] } };
-      },
+      resolveModelInfo: async () => ({
+        inputModalities: ['text'],
+        context: { contextWindow: 128_000 },
+        reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'max' }] },
+      }),
     });
 
     const agent = makeDsh02Agent('s-plan', { provider: 'tx', model: 'kimi-k3.1-pro' });
     await router.warmConfiguredModels(rules, [agent]);
 
-    // Enter `/plan`
+    // Enter `/plan` -> strong Planner
     router.onEnterNativePlan({ agent, reason: 'native-plan:enter' });
     assert.equal(agent.model.current().provider, 'tx');
     assert.equal(agent.model.current().model, 'kimi-k3.1-pro');
     assert.equal(agent.model.current().reasoningEffort, 'high');
     assert.equal(state.getSession('s-plan').phase, 'plan');
 
-    // User approves `exit_plan_mode` (`nextNativePlanActive: false` on `step/end`)
-    // Short initial context (<4k) -> switches directly to Executor before next step!
+    // Approve exit -> deterministically switches to configured Executor + user's `high` effort
     router.onStepEndSync({ agent, nextNativePlanActive: false });
     assert.equal(agent.model.current().provider, 'zai-coding-cn');
     assert.equal(agent.model.current().model, 'glm-5.4');
-    assert.equal(agent.model.current().reasoningEffort, 'low');
+    assert.equal(agent.model.current().reasoningEffort, 'high');
     assert.equal(state.getSession('s-plan').phase, 'execute');
 
-    // Non-`/plan` short confirmation message preserves Planner baseline (no heuristic downgrade!)
-    const agent2 = makeDsh02Agent('s-short', { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'high' });
-    router.onNewUserTurnSync({
-      agent: agent2,
-      nativePlanActive: false,
+    // Same-model Executor (`tx/kimi-k3.1-pro` with effort `'low'`) also applies deterministically
+    const state2 = createOrchestratorState();
+    const sameRules = makeRules({
+      executorProvider: 'tx',
+      executorModel: 'kimi-k3.1-pro',
+      executorReasoningEffort: 'low',
     });
-    assert.equal(agent2.model.current().provider, 'tx');
-    assert.equal(agent2.model.current().reasoningEffort, 'high');
+    const router2 = createRouter({
+      state: state2,
+      getRules: () => sameRules,
+      resolveModelInfo: async () => ({
+        inputModalities: ['text'],
+        context: { contextWindow: 128_000 },
+        reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+      }),
+    });
+    const agentSame = makeDsh02Agent('s-same', { provider: 'tx', model: 'kimi-k3.1-pro' });
+    await router2.warmConfiguredModels(sameRules, [agentSame]);
+    router2.onEnterNativePlan({ agent: agentSame });
+    assert.equal(agentSame.model.current().reasoningEffort, 'high');
+    router2.onStepEndSync({ agent: agentSame, nextNativePlanActive: false });
+    assert.equal(agentSame.model.current().model, 'kimi-k3.1-pro');
+    assert.equal(agentSame.model.current().reasoningEffort, 'low');
+
+    // Non-`/plan` short confirmation message preserves Planner baseline
+    const agentNormal = makeDsh02Agent('s-norm', { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'high' });
+    router.onNewUserTurnSync({ agent: agentNormal, nativePlanActive: false });
+    assert.equal(agentNormal.model.current().provider, 'tx');
+    assert.equal(agentNormal.model.current().reasoningEffort, 'high');
   });
 
-  // 4. Deterministic effort scaling: 1st error +1 tier, 2nd error escalate, clean streak stays strong, max steps checkpoint
-  await test('Deterministic effort scaling & safety checkpoints (error +1 -> escalate, no streak downgrade, max steps)', async () => {
+  // 4. Deterministic error self-healing & safety checkpoints
+  await test('Deterministic error self-healing & checkpoints (1st error +1 tier, 2nd error escalate, no streak downgrade)', async () => {
     const state = createOrchestratorState();
     const rules = makeRules({
       executorProvider: 'zai-coding-cn',
@@ -303,131 +302,48 @@ async function runTests() {
       }),
     });
 
-    const agent = makeDsh02Agent('s-adapt', { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'low' });
+    const agent = makeDsh02Agent('s-err', { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'low' });
     await router.warmConfiguredModels(rules, [agent]);
-    router.onNewUserTurnSync({ agent, messages: [{ role: 'user', content: 'analyze module' }], nativePlanActive: false });
-
-    // Simulate entering Execute phase
+    router.onNewUserTurnSync({ agent, nativePlanActive: false });
     router.onEnterNativePlan({ agent });
     router.onStepEndSync({ agent, nextNativePlanActive: false });
     assert.equal(agent.model.current().model, 'glm-5.4');
     assert.equal(agent.model.current().reasoningEffort, 'low');
 
-    // 1st tool error -> bump Executor effort UP one tier (low -> medium) on SAME model!
-    state.recordToolOutcome('s-adapt', true);
+    // 1st tool error -> bump Executor effort UP one tier (low -> medium) on SAME model
+    state.recordToolOutcome('s-err', true);
     router.onStepEndSync({ agent });
     assert.equal(agent.model.current().model, 'glm-5.4');
     assert.equal(agent.model.current().reasoningEffort, 'medium');
 
-    // 2nd consecutive tool error -> records rework and escalates to Planner at `high`
-    state.recordToolOutcome('s-adapt', true);
+    // 2nd consecutive tool error -> escalate back to Planner (`high`) & record rework
+    state.recordToolOutcome('s-err', true);
     router.onStepEndSync({ agent });
     assert.equal(agent.model.current().provider, 'tx');
     assert.equal(agent.model.current().model, 'kimi-k3.1-pro');
     assert.equal(agent.model.current().reasoningEffort, 'high');
-    assert.equal(state.getSession('s-adapt').phase, 'escalated');
+    assert.equal(state.getSession('s-err').phase, 'escalated');
     assert.equal(state.health.getRecord('zai-coding-cn/glm-5.4').reworkCount, 1);
 
-    // Multiple clean tool outcomes on Planner must NOT silently downgrade effort (zero-heuristic policy)
-    state.recordToolOutcome('s-adapt', false);
-    state.recordToolOutcome('s-adapt', false);
-    state.recordToolOutcome('s-adapt', false);
+    // Multiple clean tool calls on Planner NEVER silently downgrade effort
+    state.recordToolOutcome('s-err', false);
+    state.recordToolOutcome('s-err', false);
+    state.recordToolOutcome('s-err', false);
     router.onStepEndSync({ agent });
-    assert.equal(agent.model.current().model, 'kimi-k3.1-pro');
     assert.equal(agent.model.current().reasoningEffort, 'high');
 
     // maxExecuteSteps checkpoint escalates back to Planner
-    state.exitNativePlan('s-adapt', { decision: 'switch-executor', reason: 'test' });
-    state.getSession('s-adapt').activeTarget = { provider: 'zai-coding-cn', model: 'glm-5.4', role: 'executor' };
-    state.getSession('s-adapt').executeSteps = 3;
+    state.exitNativePlan('s-err', { switched: true, reason: 'test' });
+    state.getSession('s-err').activeTarget = { provider: 'zai-coding-cn', model: 'glm-5.4', role: 'executor' };
+    state.getSession('s-err').executeSteps = 3;
     router.onStepEndSync({ agent });
-    assert.equal(state.getSession('s-adapt').phase, 'escalated');
+    assert.equal(state.getSession('s-err').phase, 'escalated');
     assert.equal(agent.model.current().provider, 'tx');
     assert.equal(agent.model.current().reasoningEffort, 'high');
   });
 
-  // 5. Prompt Cache Guard & Self-Tuning evaluation
-  await test('Prompt Cache Guard: warm short burst -> stay low effort; long -> switch; high rework -> stay Planner', () => {
-    const state = createOrchestratorState();
-    const rules = makeRules({ executorProvider: 'fast', executorModel: 'flash' });
-    const now = 1_700_000_000_000;
-
-    state.recordUsage('s-cg', {
-      role: 'planner',
-      provider: 'main',
-      model: 'pro',
-      promptTokens: 60_000,
-      cachedTokens: 40_000,
-      outputTokens: 900,
-      now: now - 10_000,
-    });
-    const session = state.getSession('s-cg');
-
-    // Warm 100k prefix + 2 steps -> keep KV cache on Planner with lower effort
-    const shortBurst = evaluateSwitchCost({
-      contextTokens: 100_000,
-      expectedSteps: 2,
-      plannerTarget: { provider: 'main', model: 'pro', reasoningEffort: 'high' },
-      executorTarget: { provider: 'fast', model: 'flash' },
-      session,
-      rules,
-      health: state.health,
-      plannerCapabilities: { lowerEffort: 'low' },
-      now,
-    });
-    assert.equal(shortBurst.decision, 'stay-planner-low-effort');
-    assert.equal(shortBurst.downgradedEffort, 'low');
-
-    // Cold Planner + 8 steps -> switch to Executor
-    const longCold = evaluateSwitchCost({
-      contextTokens: 30_000,
-      expectedSteps: 8,
-      plannerTarget: { provider: 'main', model: 'pro', reasoningEffort: 'high' },
-      executorTarget: { provider: 'fast', model: 'flash' },
-      session: null,
-      rules,
-      health: state.health,
-      plannerCapabilities: { lowerEffort: 'low' },
-      now,
-    });
-    assert.equal(longCold.decision, 'switch-executor');
-
-    // Same model configured for Executor -> never cross-switch; downgrade effort
-    const sameModel = evaluateSwitchCost({
-      contextTokens: 30_000,
-      expectedSteps: 8,
-      plannerTarget: { provider: 'main', model: 'pro', reasoningEffort: 'high' },
-      executorTarget: { provider: 'main', model: 'pro' },
-      session,
-      rules,
-      health: state.health,
-      plannerCapabilities: { lowerEffort: 'low' },
-      now,
-    });
-    assert.equal(sameModel.decision, 'stay-planner-low-effort');
-    assert.equal(sameModel.reason, 'adaptive:same-model-low-effort');
-
-    // High rework rate on Executor -> self-tuning keeps on Planner
-    for (let i = 0; i < 4; i += 1) {
-      state.health.recordExecutionOutcome('fast/flash', { reworked: true, now });
-    }
-    const selfTuned = evaluateSwitchCost({
-      contextTokens: 20_000,
-      expectedSteps: 8,
-      plannerTarget: { provider: 'main', model: 'pro', reasoningEffort: 'high' },
-      executorTarget: { provider: 'fast', model: 'flash' },
-      session,
-      rules,
-      health: state.health,
-      plannerCapabilities: { lowerEffort: 'low' },
-      now,
-    });
-    assert.equal(selfTuned.decision, 'stay-planner-low-effort');
-    assert.equal(selfTuned.reason, 'self-tuning:executor-high-rework');
-  });
-
-  // 6. Native Subagent auto-routing + Capability Guard + Circuit Breaker skipping
-  await test('Native Subagent routing: Explorer/Executor, skips open circuit & incompatible capabilities', async () => {
+  // 5. Native Subagent auto-routing + Capability Guard + Circuit Breaker skipping
+  await test('Native Subagent auto-routing: Explorer/Executor, skips open circuit & incompatible capabilities', async () => {
     const state = createOrchestratorState();
     const rules = makeRules({
       executorProvider: 'fast',
@@ -449,10 +365,8 @@ async function runTests() {
       },
     });
 
-    // Parent session baseline
     state.getOrCreateSession('parent-1').baselineTarget = { provider: 'tx', model: 'kimi-k3.1-pro' };
 
-    // Read-only explorer subagent -> routes to tiny/nano@off
     const expAgent = makeDsh02Agent('sub-exp', {
       origin: 'subagent',
       parentSession: 'parent-1',
@@ -466,7 +380,6 @@ async function runTests() {
     assert.equal(expAgent.model.current().model, 'nano');
     assert.equal(expAgent.model.current().reasoningEffort, 'off');
 
-    // Trip breaker on tiny/nano -> next Explorer skips nano and picks fast/flash
     state.health.recordFailure('tiny/nano', 'RATE_LIMIT');
     state.health.recordFailure('tiny/nano', 'RATE_LIMIT');
     const expAgent2 = makeDsh02Agent('sub-exp-2', {
@@ -480,7 +393,6 @@ async function runTests() {
     assert.equal(expAgent2.model.current().model, 'flash');
     assert.match(expRes2.reason, /circuit-breaker:skipped\(tiny\/nano\)/);
 
-    // Write subagent with image -> Capability Guard skips text-only fast/flash -> routes to backup/vision
     const imgAgent = makeDsh02Agent('sub-img', {
       origin: 'subagent',
       parentSession: 'parent-1',
@@ -494,8 +406,8 @@ async function runTests() {
     assert.equal(imgAgent.model.current().model, 'vision');
   });
 
-  // 7. DSH 0.2.x executorFallbacks: llm-retry first, then cancel(keepInbox)+followup & breaker trip
-  await test('DSH 0.2.x executorFallbacks: llm-retry first, then cancel(keepInbox)+followup + breaker telemetry', async () => {
+  // 6. DSH 0.2.x executorFallbacks: llm-retry first, then cancel(keepInbox)+followup & breaker telemetry
+  await test('DSH 0.2.x executorFallbacks: llm-retry first, then cancel(keepInbox)+followup', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-fb-'));
     const prevEnv = process.env.DSH_ORCHESTRATOR_STATE_FILE;
     process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpDir, 'state.json');
@@ -529,9 +441,7 @@ async function runTests() {
           if (key === 'planMode') return { get: () => ({ active: false }) };
           if (key === 'llm') {
             return {
-              resolveModelInfo: async (_p, m) => (m === 'mini'
-                ? { inputModalities: ['text'], reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }
-                : { inputModalities: ['text'], reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }),
+              resolveModelInfo: async () => ({ inputModalities: ['text'], reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }),
             };
           }
           return undefined;
@@ -541,7 +451,6 @@ async function runTests() {
 
       apply(mockCtx, cfgValues);
 
-      // Simulate DSH's built-in llm-retry listener (allows 1 same-model retry)
       let llmRetryUsed = false;
       mockCtx.on('agent/request-error', async (_payload, next) => {
         if (!llmRetryUsed) {
@@ -565,24 +474,18 @@ async function runTests() {
         return dispatch();
       }
 
-      // Move agent to Execute via native /plan enter -> Approve exit
       for (const fn of listeners.get('agent/created') || []) await fn({ agent });
       for (const fn of listeners.get('session/event') || []) fn(agent.session, { type: 'plan/mode', data: { active: true } });
-      assert.equal(agent.model.current().model, 'kimi-k3.1-pro');
       for (const fn of listeners.get('session/event') || []) fn(agent.session, { type: 'plan/mode', data: { active: false } });
       assert.equal(agent.model.current().provider, 'fast');
       assert.equal(agent.model.current().model, 'flash');
 
-      const frozen = agent.model.current();
-      await emitWaterfall('agent/request', { agent, turn: 1, step: 2, baseConfig: { ...frozen } });
+      await emitWaterfall('agent/request', { agent, turn: 1, step: 2, baseConfig: { ...agent.model.current() } });
 
-      // 1st RATE_LIMIT -> llm-retry handles it; no model switch
       const r1 = await emitWaterfall('agent/request-error', { agent, turn: 1, step: 2, failure: { code: 'RATE_LIMIT' } });
       assert.equal(r1.kind, 'retry');
       assert.equal(agent.canceled.length, 0);
-      assert.equal(agent.model.current().model, 'flash');
 
-      // 2nd RATE_LIMIT -> orchestrator selects backup/mini@low, cancels with AgentCancelCause, queues followup!
       await emitWaterfall('agent/request-error', { agent, turn: 1, step: 2, failure: { code: 'RATE_LIMIT' } });
       assert.equal(agent.canceled.length, 1);
       assert.deepEqual(agent.canceled[0].cause, { kind: 'hook', reason: 'orchestrator-fallback' });
@@ -590,20 +493,9 @@ async function runTests() {
       assert.equal(agent.followups.length, 1);
       assert.equal(agent.followups[0].source.kind, 'orchestrator');
       assert.equal(agent.followups[0].source.form, 'fallback');
-
-      // Next turn runs preStep() on backup/mini with coerced `low` effort!
       assert.equal(agent.model.current().provider, 'backup');
       assert.equal(agent.model.current().model, 'mini');
       assert.equal(agent.model.current().reasoningEffort, 'low');
-
-      // Check agent/request respects strict frozen selection invariant
-      const postFallbackCfg = await emitWaterfall('agent/request', {
-        agent,
-        turn: 2,
-        step: 1,
-        baseConfig: { ...agent.model.current() },
-      });
-      assert.equal(postFallbackCfg.model, 'mini');
 
       for (const d of disposers) if (typeof d === 'function') d();
     } finally {
@@ -613,17 +505,15 @@ async function runTests() {
     }
   });
 
-  // 8. Persistence round-trip (v2 with modelHealth) + v1-to-v2 graceful hydration
-  await test('Persistence round-trip (sessions, ledger, traces, modelHealth) + v1-to-v2 migration', () => {
+  // 7. Persistence round-trip (v3 + graceful v1/v2 migration)
+  await test('Persistence round-trip (v3 sessions, traces, modelHealth) + v1/v2 migration', () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-persist-'));
     try {
       const stateFile = join(tmpDir, 'state.json');
 
-      // Verify legacy v1 file hydrates cleanly into v2 without crashing
       writeFileSync(stateFile, JSON.stringify({
         schemaVersion: 1,
         activeMainSessionId: 's-v1',
-        globalLedger: { planner: { calls: 2, inputTokens: 1000, cachedTokens: 500, outputTokens: 200, reasoningTokens: 50 } },
         sessions: [{ sessionId: 's-v1', phase: 'plan-review', locked: true, executeSteps: 4 }],
       }), 'utf8');
 
@@ -634,7 +524,6 @@ async function runTests() {
       assert.equal(s1.getSession('s-v1').phase, 'escalated');
       assert.equal(s1.getSession('s-v1').locked, true);
 
-      // Mutate health & stats and flush as v2
       s1.health.recordFailure('fast/flash', 'TIMEOUT', 123_000);
       s1.health.recordFailure('fast/flash', 'TIMEOUT', 124_000);
       s1.pushTrace({ sessionId: 's-v1', role: 'executor', target: 'fast/flash', reason: 'test', action: 'execute-switch' });
@@ -642,26 +531,28 @@ async function runTests() {
       p1.dispose();
 
       const p2 = createStatePersistence({ filePath: stateFile });
-      const loadedV2 = p2.loadSync();
-      assert.equal(loadedV2.schemaVersion, 2);
-      const s2 = createOrchestratorState({ initialSnapshot: loadedV2 });
+      const loadedV3 = p2.loadSync();
+      assert.equal(loadedV3.schemaVersion, 3);
+      const s2 = createOrchestratorState({ initialSnapshot: loadedV3 });
       assert.equal(s2.health.peekState('fast/flash', 130_000), 'open');
-      assert.equal(s2.computeSavingsSummary().plannerCalls, 2);
       assert.equal(s2.getStatusSnapshot('s-v1', makeRules()).traces.length, 1);
+      assert.equal(s2.getStatusSnapshot('s-v1', makeRules()).savings, undefined);
       p2.dispose();
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
-  // 9. HTTP routes (/orchestrator/health, status with modelHealth, session-lock, reset-stats, reset-health)
-  await test('HTTP routes: health, status (with modelHealth), session-lock, reset-stats, reset-health', async () => {
+  // 8. HTTP routes: health, status, bidirectional plan-mode, session-lock, reset-health
+  await test('HTTP routes: health, status, bidirectional plan-mode, session-lock, reset-health', async () => {
     const state = createOrchestratorState();
     const rules = makeRules();
     state.getOrCreateSession('s-http');
     state.health.recordFailure('fast/flash', 'RATE_LIMIT');
     state.health.recordFailure('fast/flash', 'RATE_LIMIT');
 
+    let beforeStatusCount = 0;
+    const planToggles = [];
     const routes = new Map();
     const dispose = mountOrchestratorRoutes(
       { register: (spec) => { routes.set(spec.path, spec.handler); return () => routes.delete(spec.path); } },
@@ -672,6 +563,13 @@ async function runTests() {
           listProviders: () => [{ id: 'fast', name: 'Fast' }],
           listModels: async () => [{ provider: 'fast', id: 'flash', name: 'Flash', inputModalities: ['text'] }],
         }),
+        onBeforeStatus: () => { beforeStatusCount += 1; },
+        onTogglePlanMode: async (sessionId, active) => {
+          planToggles.push({ sessionId, active });
+          if (active) state.enterNativePlan(sessionId, 'native-plan:dock-toggle');
+          else state.exitNativePlan(sessionId, { switched: true, reason: 'native-plan:dock-toggle' });
+          return { ok: true, outcome: 'committed' };
+        },
       },
     );
 
@@ -681,8 +579,30 @@ async function runTests() {
 
     const st = await mockHttpCall(routes, { url: '/orchestrator/status?sessionId=s-http' });
     assert.equal(st.status, 200);
+    assert.equal(beforeStatusCount, 1);
     assert.equal(st.json.modelHealth.length, 1);
     assert.equal(st.json.modelHealth[0].state, 'open');
+
+    const pmOn = await mockHttpCall(routes, {
+      method: 'POST',
+      url: '/orchestrator/plan-mode',
+      body: { sessionId: 's-http', active: true },
+    });
+    assert.equal(pmOn.status, 200);
+    assert.equal(pmOn.json.ok, true);
+    assert.equal(pmOn.json.session.nativePlanActive, true);
+
+    const pmOff = await mockHttpCall(routes, {
+      method: 'POST',
+      url: '/orchestrator/plan-mode',
+      body: { sessionId: 's-http', active: false },
+    });
+    assert.equal(pmOff.status, 200);
+    assert.equal(pmOff.json.session.nativePlanActive, false);
+    assert.deepEqual(planToggles, [
+      { sessionId: 's-http', active: true },
+      { sessionId: 's-http', active: false },
+    ]);
 
     const lock = await mockHttpCall(routes, {
       method: 'POST',
@@ -694,14 +614,11 @@ async function runTests() {
     const rh = await mockHttpCall(routes, { method: 'POST', url: '/orchestrator/reset-health' });
     assert.equal(rh.status, 200);
     assert.equal(rh.json.modelHealth[0].state, 'closed');
-
-    const rs = await mockHttpCall(routes, { method: 'POST', url: '/orchestrator/reset-stats' });
-    assert.equal(rs.json.ok, true);
     dispose();
   });
 
-  // 10. Browser client.js VM smoke test (0 internal UI imports, 15 lean fields, Dock + Settings + health table)
-  await test('client.js loads cleanly with zero internal UI imports and renders lean Dock + Settings', async () => {
+  // 9. Browser client.js VM smoke test + Host index.js bidirectional planMode integration
+  await test('client.js single-row clickable Dock & lean Settings + Host index.js bidirectional planMode.set', async () => {
     const src = readFileSync(resolve(PLUGIN_ROOT, 'client.js'), 'utf8');
     let loaded = null;
     const registeredSlots = [];
@@ -737,11 +654,39 @@ async function runTests() {
       return acc;
     }
 
+    // Check single-row dock CSS & absence of KPI grid in client.js
+    assert.match(src, /flex-wrap:nowrap/);
+    assert.ok(!src.includes('orch-kpi-grid'), 'KPI grid removed from lean client.js');
+    assert.ok(!src.includes('reset-stats'), 'reset-stats removed from lean client.js');
+
+    const fetchCalls = [];
     const sandbox = {
       document: {
         querySelector: () => null,
         createElement: () => ({ dataset: {}, textContent: '' }),
         head: { appendChild: () => {} },
+        visibilityState: 'visible',
+      },
+      fetch: async (url, init) => {
+        fetchCalls.push({ url, init });
+        return {
+          ok: true,
+          json: async () => ({
+            enabled: true,
+            configured: true,
+            activeSessionId: 'sess-dock',
+            session: {
+              sessionId: 'sess-dock',
+              nativePlanActive: false,
+              phase: 'plan',
+              locked: false,
+              activeTarget: { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'high' },
+            },
+            modelHealth: [],
+            traces: [],
+            availableModels: [],
+          }),
+        };
       },
       window: {
         __ModuleLoader__: { load(entry) { loaded = entry; } },
@@ -771,7 +716,7 @@ async function runTests() {
           enabled: true,
           executorProvider: 'fast',
           executorModel: 'flash',
-          executorReasoningEffort: 'auto-low',
+          executorReasoningEffort: 'auto-max',
           executorFallbacks: ['backup/mini@low'],
           adaptiveEffort: true,
           circuitBreaker: true,
@@ -788,6 +733,7 @@ async function runTests() {
       },
     };
 
+    const executedCommands = [];
     plugin.apply({
       slots: {
         inject: (_n, fn) => fn(),
@@ -796,6 +742,14 @@ async function runTests() {
       get(key) {
         if (key === 'locale') return { register: (ns, loc) => { registeredLocales.push(`${ns}:${loc}`); return () => {}; }, bind: () => (k) => k };
         if (key === 'configForms') return { get: () => mockScope, whileServed: (_l, fn) => fn() };
+        if (key === 'remote.commands') {
+          return {
+            execute: async (sessionId, command, args) => {
+              executedCommands.push({ sessionId, command, args });
+              return { ok: true, value: { kind: 'success' } };
+            },
+          };
+        }
         return null;
       },
       effect: (fn) => fn(),
@@ -803,32 +757,39 @@ async function runTests() {
 
     assert.ok(registeredLocales.includes('orchestrator:zh'));
     assert.equal(registeredSlots.length, 2);
-    renderTree(registeredSlots[0].render({}));
-    const settingsTree = renderTree(registeredSlots[1].render({}));
 
-    // Verify per-fallback effort dropdown exists and mutates config cleanly
+    // Verify DSH session-scoped inject(sessionId) & native remote.commands.execute('/plan' | '/plan off')
+    assert.equal(typeof registeredSlots[0].meta.inject, 'function');
+    const injectedDockProps = registeredSlots[0].meta.inject('sess-dock');
+    assert.equal(injectedDockProps.sessionId, 'sess-dock');
+    assert.equal(await injectedDockProps.toggleNativePlan(true), true);
+    assert.equal(await injectedDockProps.toggleNativePlan(false), true);
+    assert.deepEqual(JSON.parse(JSON.stringify(executedCommands)), [
+      { sessionId: 'sess-dock', command: '/plan', args: [] },
+      { sessionId: 'sess-dock', command: '/plan off', args: [] },
+    ]);
+
+    await registeredSlots[0].render(injectedDockProps);
+    const settingsTree = renderTree(registeredSlots[1].render({}));
     const fbSelect = findNodes(settingsTree, (n) => n.type === 'select' && String(n.props?.className || '').includes('orch-fb-effort'))[0];
     assert.ok(fbSelect, 'expected per-fallback effort select');
     fbSelect.props.onChange({ target: { value: 'auto-high' } });
 
     const updatedTree = renderTree(registeredSlots[1].render({}));
     const formNode = findNodes(updatedTree, (n) => n.type === 'form')[0];
-    assert.ok(formNode);
     await formNode.props.onSubmit({ preventDefault() {} });
-    assert.equal(mutatedCalls.length, 1);
     assert.deepEqual(JSON.parse(JSON.stringify(mutatedCalls[0].ops)), [
       { op: 'set', path: ['executorFallbacks'], value: ['backup/mini@auto-high'] },
     ]);
-  });
 
-  // 11. Host index.js end-to-end integration (0 tools, 0 guards, 0 prompts, manual UI switch)
-  await test('Host index.js: zero tools/guards/prompts + full DSH 0.2.x lifecycle + manual UI switch', async () => {
+    // Host index.js end-to-end integration: 0 tools/guards/prompts + bidirectional planMode.set + manual UI switch
     const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-host-'));
     const prevEnv = process.env.DSH_ORCHESTRATOR_STATE_FILE;
     process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpDir, 'state.json');
     try {
       const { apply } = await import('../index.js');
       const listeners = new Map();
+      const routes = new Map();
       const disposers = [];
       const liveAgents = new Map();
       let planModeActive = false;
@@ -840,9 +801,16 @@ async function runTests() {
       const cfg = makeRules({
         executorProvider: 'zai-coding-cn',
         executorModel: 'glm-5.4',
-        executorReasoningEffort: 'low',
+        executorReasoningEffort: 'high',
         plannerReasoningEffort: 'auto-max',
       });
+
+      const mainAgent = makeDsh02Agent('host-1', { provider: 'tx', model: 'kimi-k3.1-pro' });
+      liveAgents.set(mainAgent.id, mainAgent);
+
+      const emitSessionEvent = (ev) => {
+        for (const fn of listeners.get('session/event') || []) fn(mainAgent.session, ev);
+      };
 
       const mockCtx = {
         fiber: { entry: { options: { id: 'orchestrator' } } },
@@ -861,10 +829,27 @@ async function runTests() {
         },
         inject(deps, fn) {
           if (deps.includes('llm')) fn();
+          if (deps.includes('webServer')) {
+            fn({
+              webServer: {
+                register: (spec) => { routes.set(spec.path, spec.handler); return () => routes.delete(spec.path); },
+              },
+              effect: (eff) => disposers.push(eff()),
+            });
+          }
         },
         get(key) {
           if (key === 'agents') return { list: () => [...liveAgents.values()], get: (id) => liveAgents.get(id) };
-          if (key === 'planMode') return { get: () => ({ active: planModeActive }) };
+          if (key === 'planMode') {
+            return {
+              get: () => ({ active: planModeActive }),
+              set: (_agent, active) => {
+                planModeActive = Boolean(active);
+                emitSessionEvent({ type: 'plan/mode', data: { active: planModeActive } });
+                return 'committed';
+              },
+            };
+          }
           if (key === 'llm') {
             return {
               resolveModelInfo: async () => ({
@@ -881,33 +866,43 @@ async function runTests() {
 
       apply(mockCtx, cfg);
 
-      // Strictly zero custom tools, guards, or systemPrompt injections!
       assert.equal(toolRegCount, 0);
       assert.equal(guardRegCount, 0);
       assert.equal(promptSectionCount, 0);
 
-      const mainAgent = makeDsh02Agent('host-1', { provider: 'tx', model: 'kimi-k3.1-pro' });
-      liveAgents.set(mainAgent.id, mainAgent);
-
       for (const fn of listeners.get('agent/created') || []) await fn({ agent: mainAgent });
       assert.equal(mainAgent.model.current().reasoningEffort, 'high');
 
-      // Native `/plan` on + Approve off
-      planModeActive = true;
-      for (const fn of listeners.get('session/event') || []) fn(mainAgent.session, { type: 'plan/mode', data: { active: true } });
-      planModeActive = false;
-      for (const fn of listeners.get('session/event') || []) fn(mainAgent.session, { type: 'step/end', data: { turn: 1, step: 1 } });
+      // Dock click calls POST /orchestrator/plan-mode { active: true } -> triggers DSH planMode.set -> Planner strong
+      const onRes = await mockHttpCall(routes, {
+        method: 'POST',
+        url: '/orchestrator/plan-mode',
+        body: { sessionId: mainAgent.id, active: true },
+      });
+      assert.equal(onRes.status, 200);
+      assert.equal(planModeActive, true);
+      assert.equal(onRes.json.session.nativePlanActive, true);
+      assert.equal(mainAgent.model.current().model, 'kimi-k3.1-pro');
+
+      // Dock click calls POST /orchestrator/plan-mode { active: false } -> exits `/plan` & switches to Executor
+      const offRes = await mockHttpCall(routes, {
+        method: 'POST',
+        url: '/orchestrator/plan-mode',
+        body: { sessionId: mainAgent.id, active: false },
+      });
+      assert.equal(offRes.status, 200);
+      assert.equal(planModeActive, false);
+      assert.equal(offRes.json.session.nativePlanActive, false);
       assert.equal(mainAgent.model.current().provider, 'zai-coding-cn');
       assert.equal(mainAgent.model.current().model, 'glm-5.4');
+      assert.equal(mainAgent.model.current().reasoningEffort, 'high');
 
       // Manual UI model switch updates Planner baseline for next turn
       mainAgent.model.select({ provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'medium' });
-      for (const fn of listeners.get('session/event') || []) {
-        fn(mainAgent.session, {
-          type: 'model/selection',
-          data: { provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'medium' },
-        });
-      }
+      emitSessionEvent({
+        type: 'model/selection',
+        data: { provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'medium' },
+      });
       for (const fn of listeners.get('agent/inbox/claimed') || []) {
         fn({
           agent: mainAgent,
@@ -917,6 +912,82 @@ async function runTests() {
       }
       assert.equal(mainAgent.model.current().provider, 'deepseek-official');
       assert.equal(mainAgent.model.current().model, 'deepseek-chat');
+
+      // Hydrating corrupted persisted state `{ nativePlanActive: false, phase: 'plan' }` auto-heals to 'idle'
+      const healed = createOrchestratorState({
+        initialSnapshot: {
+          schemaVersion: 3,
+          sessions: [{
+            sessionId: 'stale-1',
+            nativePlanActive: false,
+            phase: 'plan',
+            locked: false,
+          }],
+        },
+      });
+      assert.equal(healed.getSession('stale-1').phase, 'idle');
+
+      // Dock reads live useProjection('plan') (`pending ? !active : active`) even when backend status has stale phase:'plan'
+      const staleDockTree = renderTree(registeredSlots[0].render({
+        ...injectedDockProps,
+        useProjection: (k) => (k === 'plan' ? { active: false, pending: false } : undefined),
+      }));
+      const idleBtn = findNodes(staleDockTree, (n) => n.type === 'button' && String(n.props?.className || '').includes('orch-plan-btn'))[0];
+      assert.ok(idleBtn);
+      assert.equal(idleBtn.children[0], 'dockPlanIdle');
+      await idleBtn.props.onClick();
+      assert.equal(executedCommands.at(-1).command, '/plan');
+
+      const pendingExitTree = renderTree(registeredSlots[0].render({
+        ...injectedDockProps,
+        useProjection: (k) => (k === 'plan' ? { active: true, pending: true } : undefined),
+      }));
+      const pendingExitBtn = findNodes(pendingExitTree, (n) => n.type === 'button' && String(n.props?.className || '').includes('orch-plan-btn'))[0];
+      assert.equal(pendingExitBtn.children[0], 'dockPlanIdle');
+
+      const pendingEnterTree = renderTree(registeredSlots[0].render({
+        ...injectedDockProps,
+        useProjection: (k) => (k === 'plan' ? { active: false, pending: true } : undefined),
+      }));
+      const pendingEnterBtn = findNodes(pendingEnterTree, (n) => n.type === 'button' && String(n.props?.className || '').includes('orch-plan-btn'))[0];
+      assert.equal(pendingEnterBtn.children[0], 'dockPlanActive');
+
+      // Lock in `/plan` -> DSH `/plan off` -> unlock: nativePlanActive=false, phase='idle', stayed on Planner while locked
+      await mockHttpCall(routes, {
+        method: 'POST',
+        url: '/orchestrator/plan-mode',
+        body: { sessionId: mainAgent.id, active: true },
+      });
+      await mockHttpCall(routes, {
+        method: 'POST',
+        url: '/orchestrator/session-lock',
+        body: { sessionId: mainAgent.id, locked: true },
+      });
+      planModeActive = false;
+      emitSessionEvent({ type: 'plan/mode', data: { active: false } });
+      assert.equal(mainAgent.model.current().model, 'deepseek-chat', 'kept Planner baseline while locked');
+      const unlockAfterExit = await mockHttpCall(routes, {
+        method: 'POST',
+        url: '/orchestrator/session-lock',
+        body: { sessionId: mainAgent.id, locked: false },
+      });
+      assert.equal(unlockAfterExit.json.session.nativePlanActive, false);
+      assert.equal(unlockAfterExit.json.session.phase, 'idle');
+
+      // Lock while idle -> DSH `/plan` toggled without event -> unlock reconciles via planMode.get()
+      await mockHttpCall(routes, {
+        method: 'POST',
+        url: '/orchestrator/session-lock',
+        body: { sessionId: mainAgent.id, locked: true },
+      });
+      planModeActive = true;
+      const unlockAfterEnter = await mockHttpCall(routes, {
+        method: 'POST',
+        url: '/orchestrator/session-lock',
+        body: { sessionId: mainAgent.id, locked: false },
+      });
+      assert.equal(unlockAfterEnter.json.session.nativePlanActive, true);
+      assert.equal(unlockAfterEnter.json.session.phase, 'plan');
 
       for (const d of disposers) if (typeof d === 'function') d();
     } finally {

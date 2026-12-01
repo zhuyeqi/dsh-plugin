@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "模型编排器",
-    "description": "深度融合 DSH 原生 /plan，只绑定确定性事件调整思考档位与切模，结合历史遥测熔断与原生 Subagent 自动选模。"
+    "description": "双向联动 DSH 原生计划模式，Approve 后确定性切换 Executor，结合报错自愈、遥测熔断与原生 Subagent 自动选模。"
   }
 }

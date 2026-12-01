@@ -1,6 +1,6 @@
 /**
- * Orchestrator runtime state machine, per-model prompt-cache & telemetry ledger,
- * circuit-breaker health integration, and v1->v2 cross-restart hydration.
+ * Orchestrator runtime state machine, circuit-breaker health integration,
+ * and v1/v2 -> v3 cross-restart hydration.
  *
  * Pure ESM with zero DSH package dependencies so unit tests run directly in Node.
  * @module dsh-plugin-orchestrator/state
@@ -8,19 +8,10 @@
 
 import { createHealthTracker } from './health.js';
 
-const MAX_TRACES = 25;
+const MAX_TRACES = 15;
 const MAX_PERSISTED_SESSIONS = 100;
 const SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const DEFAULT_CACHE_TTL_MS = 300_000;
-const EMA_ALPHA = 0.35;
-
-const REF_COST_PLANNER = 5;
-const REF_COST_EXECUTOR = 1;
-const REF_COST_EXPLORER = 0.5;
-const REF_CACHE_READ_DISCOUNT = 0.1;
-const REF_OUTPUT_INPUT_RATIO = 4.0;
-
-const VALID_PHASES = new Set(['idle', 'plan', 'execute', 'adaptive-burst', 'escalated']);
+const VALID_PHASES = new Set(['idle', 'plan', 'execute', 'escalated']);
 
 /**
  * Normalize the 15 flat configuration fields.
@@ -58,66 +49,13 @@ function posInt(value, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.trunc(n)));
 }
 
-function emptyRoleLedger() {
-  return {
-    calls: 0,
-    inputTokens: 0,
-    cachedTokens: 0,
-    outputTokens: 0,
-    reasoningTokens: 0,
-  };
-}
-
-function normalizeRoleLedger(src) {
-  if (!src || typeof src !== 'object') return emptyRoleLedger();
-  return {
-    calls: Math.max(0, Math.trunc(Number(src.calls) || 0)),
-    inputTokens: Math.max(0, Number(src.inputTokens) || 0),
-    cachedTokens: Math.max(0, Number(src.cachedTokens) || 0),
-    outputTokens: Math.max(0, Number(src.outputTokens) || 0),
-    reasoningTokens: Math.max(0, Number(src.reasoningTokens) || 0),
-  };
-}
-
-function emptyLedger() {
-  return {
-    planner: emptyRoleLedger(),
-    executor: emptyRoleLedger(),
-    explorer: emptyRoleLedger(),
-  };
-}
-
-function normalizeLedger(src) {
-  if (!src || typeof src !== 'object') return emptyLedger();
-  return {
-    planner: normalizeRoleLedger(src.planner),
-    executor: normalizeRoleLedger(src.executor),
-    explorer: normalizeRoleLedger(src.explorer),
-  };
-}
-
-function normalizeCacheEntry(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  return {
-    lastUsedAt: Number(raw.lastUsedAt) || 0,
-    cachedPrefixTokens: Math.max(0, Number(raw.cachedPrefixTokens) || 0),
-    lastTotalInputTokens: Math.max(0, Number(raw.lastTotalInputTokens) || 0),
-    repeatCalls: Math.max(0, Math.trunc(Number(raw.repeatCalls) || 0)),
-    zeroCacheRepeats: Math.max(0, Math.trunc(Number(raw.zeroCacheRepeats) || 0)),
-    observedCacheSupport: raw.observedCacheSupport === true
-      ? true
-      : raw.observedCacheSupport === false
-        ? false
-        : null,
-    emaOutputTokens: Number.isFinite(Number(raw.emaOutputTokens)) ? Number(raw.emaOutputTokens) : 1200,
-    emaDeltaTokens: Number.isFinite(Number(raw.emaDeltaTokens)) ? Number(raw.emaDeltaTokens) : 1500,
-  };
-}
-
 function normalizePhase(rawPhase, nativePlanActive) {
+  if (nativePlanActive) return 'plan';
+  if (rawPhase === 'plan') return 'idle';
   if (VALID_PHASES.has(rawPhase)) return rawPhase;
   if (rawPhase === 'plan-review') return 'escalated';
-  return nativePlanActive ? 'plan' : 'idle';
+  if (rawPhase === 'adaptive-burst') return 'idle';
+  return 'idle';
 }
 
 function createSessionRecord(sessionId, meta = {}) {
@@ -132,7 +70,6 @@ function createSessionRecord(sessionId, meta = {}) {
     executeSteps: 0,
     consecutiveToolErrors: 0,
     effortBumpedOnError: false,
-    switchesThisTurn: 0,
     fallbackIndex: 0,
     fallbackAttemptsThisTurn: 0,
     stepRetryCount: 0,
@@ -140,13 +77,9 @@ function createSessionRecord(sessionId, meta = {}) {
     stepStartedAt: 0,
     baselineTarget: null,
     activeTarget: null,
-    turnDowngradedEffort: undefined,
     lastDecisionReason: '',
-    lastSwitchDecision: null,
     lastDecision: null,
     lastUpdatedAt: Date.now(),
-    modelCache: new Map(),
-    ledger: emptyLedger(),
   };
 }
 
@@ -159,55 +92,14 @@ function hydrateSessionRecord(raw) {
   s.executeSteps = posInt(raw.executeSteps, 0, 0, 1000);
   s.consecutiveToolErrors = posInt(raw.consecutiveToolErrors, 0, 0, 100);
   s.effortBumpedOnError = raw.effortBumpedOnError === true;
-  s.switchesThisTurn = posInt(raw.switchesThisTurn, 0, 0, 50);
   s.fallbackIndex = posInt(raw.fallbackIndex, 0, 0, 50);
   s.fallbackAttemptsThisTurn = posInt(raw.fallbackAttemptsThisTurn, 0, 0, 50);
   s.baselineTarget = raw.baselineTarget && typeof raw.baselineTarget === 'object' ? { ...raw.baselineTarget } : null;
   s.activeTarget = raw.activeTarget && typeof raw.activeTarget === 'object' ? { ...raw.activeTarget } : null;
-  s.turnDowngradedEffort = typeof raw.turnDowngradedEffort === 'string' ? raw.turnDowngradedEffort : undefined;
   s.lastDecisionReason = typeof raw.lastDecisionReason === 'string' ? raw.lastDecisionReason : '';
-  s.lastSwitchDecision = raw.lastSwitchDecision && typeof raw.lastSwitchDecision === 'object'
-    ? raw.lastSwitchDecision
-    : null;
   s.lastDecision = raw.lastDecision && typeof raw.lastDecision === 'object' ? raw.lastDecision : null;
   s.lastUpdatedAt = Number(raw.lastUpdatedAt) || Date.now();
-  s.ledger = normalizeLedger(raw.ledger);
-
-  if (raw.modelCache && typeof raw.modelCache === 'object') {
-    for (const [k, v] of Object.entries(raw.modelCache)) {
-      const entry = normalizeCacheEntry(v);
-      if (entry) s.modelCache.set(k, entry);
-    }
-  }
   return s;
-}
-
-function addRoleUsage(bucket, usage) {
-  bucket.calls += 1;
-  bucket.inputTokens += Math.max(0, Number(usage.promptTokens) || 0);
-  bucket.cachedTokens += Math.max(0, Number(usage.cachedTokens) || 0);
-  bucket.outputTokens += Math.max(0, Number(usage.outputTokens) || 0);
-  bucket.reasoningTokens += Math.max(0, Number(usage.reasoningTokens) || 0);
-}
-
-function roleCostUnits(roleLedger, unitPrice) {
-  const uncachedIn = roleLedger.inputTokens * unitPrice;
-  const cachedIn = roleLedger.cachedTokens * unitPrice * REF_CACHE_READ_DISCOUNT;
-  const out = (roleLedger.outputTokens + roleLedger.reasoningTokens) * unitPrice * REF_OUTPUT_INPUT_RATIO;
-  return uncachedIn + cachedIn + out;
-}
-
-function roleTotalTokens(roleLedger) {
-  return roleLedger.inputTokens + roleLedger.cachedTokens + roleLedger.outputTokens + roleLedger.reasoningTokens;
-}
-
-function modelKey(provider, model) {
-  return `${provider || '?'}/${model || '?'}`;
-}
-
-function updateEma(prev, sample) {
-  if (prev === undefined || prev === null) return sample;
-  return Math.round(prev * (1 - EMA_ALPHA) + sample * EMA_ALPHA);
 }
 
 /**
@@ -215,8 +107,6 @@ function updateEma(prev, sample) {
  */
 export function createOrchestratorState({ initialSnapshot = null, onChange = undefined } = {}) {
   const sessions = new Map();
-  const providerCacheStats = new Map();
-  let globalLedger = emptyLedger();
   let traces = [];
   let activeMainSessionId = null;
 
@@ -230,15 +120,16 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
   });
 
   if (initialSnapshot && typeof initialSnapshot === 'object') {
-    globalLedger = normalizeLedger(initialSnapshot.globalLedger);
     if (Array.isArray(initialSnapshot.traces)) {
-      traces = initialSnapshot.traces.slice(0, MAX_TRACES);
-    }
-    if (initialSnapshot.providerCacheStats && typeof initialSnapshot.providerCacheStats === 'object') {
-      for (const [k, v] of Object.entries(initialSnapshot.providerCacheStats)) {
-        const entry = normalizeCacheEntry(v);
-        if (entry) providerCacheStats.set(k, entry);
-      }
+      traces = initialSnapshot.traces.slice(0, MAX_TRACES).map((tr) => ({
+        ts: tr.ts ?? Date.now(),
+        sessionId: tr.sessionId,
+        isSubagent: Boolean(tr.isSubagent),
+        role: tr.role,
+        target: tr.target,
+        reason: tr.reason,
+        action: tr.action,
+      }));
     }
     if (Array.isArray(initialSnapshot.sessions)) {
       for (const raw of initialSnapshot.sessions) {
@@ -251,30 +142,11 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     }
   }
 
-  function seedModelCacheFromProviderStats(record) {
-    if (record.isSubagent) return;
-    for (const [key, stat] of providerCacheStats.entries()) {
-      if (!record.modelCache.has(key)) {
-        record.modelCache.set(key, {
-          lastUsedAt: 0,
-          cachedPrefixTokens: 0,
-          lastTotalInputTokens: 0,
-          repeatCalls: stat.repeatCalls,
-          zeroCacheRepeats: stat.zeroCacheRepeats,
-          observedCacheSupport: stat.observedCacheSupport,
-          emaOutputTokens: stat.emaOutputTokens,
-          emaDeltaTokens: stat.emaDeltaTokens,
-        });
-      }
-    }
-  }
-
   function getOrCreateSession(sessionId, meta = {}) {
     if (!sessionId) throw new Error('orchestrator: sessionId is required');
     let record = sessions.get(sessionId);
     if (!record) {
       record = createSessionRecord(sessionId, meta);
-      seedModelCacheFromProviderStats(record);
       sessions.set(sessionId, record);
     } else {
       if (meta.origin === 'subagent' || meta.isSubagent === true) record.isSubagent = true;
@@ -310,29 +182,43 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     s.consecutiveToolErrors = 0;
     s.effortBumpedOnError = false;
     s.fallbackIndex = 0;
-    s.turnDowngradedEffort = undefined;
     s.lastDecisionReason = reason;
     s.lastUpdatedAt = Date.now();
     notify();
     return s;
   }
 
-  function exitNativePlan(sessionId, { decision = 'switch-executor', downgradedEffort = undefined, reason = 'native-plan:approved' } = {}) {
+  function exitNativePlan(sessionId, { switched = true, reason = 'native-plan:approved' } = {}) {
     const s = getOrCreateSession(sessionId);
     s.nativePlanActive = false;
-    s.phase = decision === 'switch-executor' ? 'execute' : 'adaptive-burst';
+    s.phase = switched ? 'execute' : 'idle';
     s.executeSteps = 0;
     s.consecutiveToolErrors = 0;
     s.effortBumpedOnError = false;
     s.fallbackIndex = 0;
-    s.turnDowngradedEffort = decision === 'stay-planner-low-effort' ? downgradedEffort : undefined;
-    if (decision === 'switch-executor') {
-      s.switchesThisTurn += 1;
-    }
     s.lastDecisionReason = reason;
-    s.lastSwitchDecision = { decision, reason, at: Date.now() };
     s.lastUpdatedAt = Date.now();
     notify();
+    return s;
+  }
+
+  function syncNativePlan(sessionId, active) {
+    const s = sessions.get(sessionId);
+    if (!s || s.isSubagent) return null;
+    const nextActive = Boolean(active);
+    if (nextActive) {
+      if (!s.nativePlanActive || s.phase !== 'plan') {
+        s.nativePlanActive = true;
+        s.phase = 'plan';
+        s.lastUpdatedAt = Date.now();
+        notify();
+      }
+    } else if (s.nativePlanActive || s.phase === 'plan') {
+      s.nativePlanActive = false;
+      if (s.phase === 'plan') s.phase = 'idle';
+      s.lastUpdatedAt = Date.now();
+      notify();
+    }
     return s;
   }
 
@@ -342,7 +228,6 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     s.executeSteps = 0;
     s.fallbackIndex = 0;
     s.effortBumpedOnError = false;
-    s.turnDowngradedEffort = undefined;
     s.lastDecisionReason = reason;
     s.lastUpdatedAt = Date.now();
     notify();
@@ -354,23 +239,14 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     if (typeof nativePlanActive === 'boolean') {
       s.nativePlanActive = nativePlanActive;
     }
-    s.switchesThisTurn = 0;
     s.fallbackIndex = 0;
     s.fallbackAttemptsThisTurn = 0;
     s.stepRetryCount = 0;
     s.lastStepKey = '';
     s.consecutiveToolErrors = 0;
     s.effortBumpedOnError = false;
-    s.turnDowngradedEffort = undefined;
-    if (s.nativePlanActive) {
-      s.phase = 'plan';
-    } else if (s.phase !== 'execute' && s.phase !== 'adaptive-burst') {
-      s.phase = 'idle';
-    } else {
-      // Fresh user message ends any prior burst unless still inside an execute phase; keep clean idle baseline
-      s.phase = 'idle';
-      s.executeSteps = 0;
-    }
+    s.executeSteps = 0;
+    s.phase = s.nativePlanActive ? 'plan' : 'idle';
     s.lastUpdatedAt = Date.now();
     notify();
     return s;
@@ -398,132 +274,12 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     const s = getOrCreateSession(sessionId);
     s.locked = Boolean(locked);
     if (s.locked) {
-      s.turnDowngradedEffort = undefined;
       s.effortBumpedOnError = false;
       s.lastDecisionReason = 'bypass:session-locked';
     }
     s.lastUpdatedAt = Date.now();
     notify();
     return s;
-  }
-
-  function recordUsage(sessionId, {
-    role = 'planner',
-    provider = '',
-    model = '',
-    promptTokens = 0,
-    cachedTokens = 0,
-    outputTokens = 0,
-    reasoningTokens = 0,
-    cacheTtlMs = DEFAULT_CACHE_TTL_MS,
-    now = Date.now(),
-  } = {}) {
-    const normalizedRole = role === 'executor' || role === 'explorer' ? role : 'planner';
-    const usage = { promptTokens, cachedTokens, outputTokens, reasoningTokens };
-    addRoleUsage(globalLedger[normalizedRole], usage);
-
-    if (!sessionId) {
-      notify();
-      return;
-    }
-    const s = getOrCreateSession(sessionId);
-    addRoleUsage(s.ledger[normalizedRole], usage);
-
-    if (provider && model) {
-      const key = modelKey(provider, model);
-      const prev = s.modelCache.get(key);
-      const totalIn = Math.max(0, Number(promptTokens) || 0) + Math.max(0, Number(cachedTokens) || 0);
-      const totalOut = Math.max(0, Number(outputTokens) || 0) + Math.max(0, Number(reasoningTokens) || 0);
-      const withinTtl = prev && prev.lastUsedAt > 0 ? (now - prev.lastUsedAt <= cacheTtlMs) : false;
-
-      let repeatCalls = prev ? prev.repeatCalls : 0;
-      let zeroCacheRepeats = prev ? prev.zeroCacheRepeats : 0;
-      let observedCacheSupport = prev ? prev.observedCacheSupport : null;
-
-      if (prev && withinTtl && totalIn >= 2000) {
-        repeatCalls += 1;
-        if ((Number(cachedTokens) || 0) > 0) {
-          observedCacheSupport = true;
-          zeroCacheRepeats = 0;
-        } else {
-          zeroCacheRepeats += 1;
-          if (repeatCalls >= 2 && zeroCacheRepeats >= 2) {
-            observedCacheSupport = false;
-          }
-        }
-      }
-
-      const rawDelta = prev && prev.lastTotalInputTokens > 0
-        ? Math.max(200, totalIn - prev.lastTotalInputTokens)
-        : 1500;
-      const nextEntry = {
-        lastUsedAt: now,
-        cachedPrefixTokens: totalIn,
-        lastTotalInputTokens: totalIn,
-        repeatCalls,
-        zeroCacheRepeats,
-        observedCacheSupport,
-        emaOutputTokens: updateEma(prev?.emaOutputTokens, Math.max(100, totalOut)),
-        emaDeltaTokens: prev && prev.lastTotalInputTokens > 0
-          ? updateEma(prev.emaDeltaTokens, rawDelta)
-          : prev?.emaDeltaTokens ?? 1500,
-      };
-      s.modelCache.set(key, nextEntry);
-      providerCacheStats.set(key, { ...nextEntry });
-    }
-    s.lastUpdatedAt = now;
-    notify();
-  }
-
-  function computeSavingsSummary(targetLedger = globalLedger) {
-    const p = targetLedger.planner;
-    const e = targetLedger.executor;
-    const x = targetLedger.explorer;
-    const calls = p.calls + e.calls + x.calls;
-    const offloadedCalls = e.calls + x.calls;
-
-    const plannerTokens = roleTotalTokens(p);
-    const executorTokens = roleTotalTokens(e);
-    const explorerTokens = roleTotalTokens(x);
-    const offloadedTokens = executorTokens + explorerTokens;
-
-    const totalUncachedIn = p.inputTokens + e.inputTokens + x.inputTokens;
-    const totalCachedIn = p.cachedTokens + e.cachedTokens + x.cachedTokens;
-    const totalInput = totalUncachedIn + totalCachedIn;
-    const cacheHitRatePct = totalInput > 0
-      ? Math.round((totalCachedIn / totalInput) * 1000) / 10
-      : 0;
-
-    const actualCostUnits =
-      roleCostUnits(p, REF_COST_PLANNER) +
-      roleCostUnits(e, REF_COST_EXECUTOR) +
-      roleCostUnits(x, REF_COST_EXPLORER);
-
-    const baselineCostUnits =
-      roleCostUnits(p, REF_COST_PLANNER) +
-      roleCostUnits(e, REF_COST_PLANNER) +
-      roleCostUnits(x, REF_COST_PLANNER);
-
-    const savedPercent = baselineCostUnits > 0
-      ? Math.max(0, Math.round(((baselineCostUnits - actualCostUnits) / baselineCostUnits) * 1000) / 10)
-      : 0;
-
-    return {
-      calls,
-      offloadedCalls,
-      plannerCalls: p.calls,
-      executorCalls: e.calls,
-      explorerCalls: x.calls,
-      plannerTokens,
-      executorTokens,
-      explorerTokens,
-      offloadedTokens,
-      totalCachedTokens: totalCachedIn,
-      cacheHitRatePct,
-      actualCostUnits: Math.round(actualCostUnits * 10) / 10,
-      baselineCostUnits: Math.round(baselineCostUnits * 10) / 10,
-      savedPercent,
-    };
   }
 
   function pushTrace(entry) {
@@ -535,18 +291,8 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
       target: entry.target,
       reason: entry.reason,
       action: entry.action,
-      cacheBreakdown: entry.cacheBreakdown ?? null,
     });
     if (traces.length > MAX_TRACES) traces = traces.slice(0, MAX_TRACES);
-    notify();
-  }
-
-  function resetStats() {
-    globalLedger = emptyLedger();
-    traces = [];
-    for (const s of sessions.values()) {
-      s.ledger = emptyLedger();
-    }
     notify();
   }
 
@@ -555,10 +301,6 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     for (const s of sessions.values()) {
       if (s.isSubagent) continue;
       if (!s.locked && now - s.lastUpdatedAt > SESSION_RETENTION_MS) continue;
-      const modelCacheObj = {};
-      for (const [k, v] of s.modelCache.entries()) {
-        modelCacheObj[k] = { ...v };
-      }
       persistedSessions.push({
         sessionId: s.sessionId,
         nativePlanActive: s.nativePlanActive,
@@ -567,34 +309,22 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
         executeSteps: s.executeSteps,
         consecutiveToolErrors: s.consecutiveToolErrors,
         effortBumpedOnError: s.effortBumpedOnError,
-        switchesThisTurn: s.switchesThisTurn,
         fallbackIndex: s.fallbackIndex,
         fallbackAttemptsThisTurn: s.fallbackAttemptsThisTurn,
         baselineTarget: s.baselineTarget,
         activeTarget: s.activeTarget,
-        turnDowngradedEffort: s.turnDowngradedEffort,
         lastDecisionReason: s.lastDecisionReason,
-        lastSwitchDecision: s.lastSwitchDecision,
         lastDecision: s.lastDecision,
         lastUpdatedAt: s.lastUpdatedAt,
-        ledger: s.ledger,
-        modelCache: modelCacheObj,
       });
     }
     persistedSessions.sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt);
 
-    const providerStatsObj = {};
-    for (const [k, v] of providerCacheStats.entries()) {
-      providerStatsObj[k] = { ...v };
-    }
-
     return {
-      schemaVersion: 2,
+      schemaVersion: 3,
       savedAt: now,
       activeMainSessionId,
-      globalLedger,
       traces: traces.slice(0, MAX_TRACES),
-      providerCacheStats: providerStatsObj,
       modelHealth: health.serialize(now),
       sessions: persistedSessions.slice(0, MAX_PERSISTED_SESSIONS),
     };
@@ -615,7 +345,6 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
       activeTarget: s.activeTarget,
       lastDecisionReason: s.lastDecisionReason,
       lastDecision: s.lastDecision,
-      savings: computeSavingsSummary(s.ledger),
       lastUpdatedAt: s.lastUpdatedAt,
     };
   }
@@ -634,13 +363,11 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     return {
       enabled: rules.enabled,
       configured: Boolean(rules.executorProvider && rules.executorModel),
-      persisted: true,
       activeSessionId: resolvedId,
       session: resolvedId ? formatSessionSummary(sessions.get(resolvedId)) : null,
       sessions: mainSessions.slice(0, 10),
-      savings: computeSavingsSummary(),
       modelHealth: health.getHealthSummary(),
-      traces: traces.slice(0, 15),
+      traces: traces.slice(0, MAX_TRACES),
       availableModels,
       rules: {
         executorTarget: rules.executorProvider && rules.executorModel
@@ -665,15 +392,12 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     disposeSession,
     enterNativePlan,
     exitNativePlan,
+    syncNativePlan,
     escalateToPlanner,
     onNewUserTurn,
     recordToolOutcome,
     setSessionLock,
-    recordUsage,
-    computeSavingsSummary,
-    computeSavings: (_rules, ledger) => computeSavingsSummary(ledger),
     pushTrace,
-    resetStats,
     serialize,
     getStatusSnapshot,
   };

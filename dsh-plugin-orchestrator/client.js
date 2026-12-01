@@ -1,11 +1,9 @@
 /**
  * Browser half of dsh-plugin-orchestrator (zero internal @deepseek-ai/* UI imports):
- *   1. `conversation.composer.dock` — live phase badge (`/plan`, Execute, Adaptive Burst,
- *      Escalated, Idle, Locked), active model/effort, tripped-breaker indicator, real cache hit %,
- *      savings, and one-click lock/unlock.
- *   2. `settings.section` — KPI metrics strip, 4 core ToggleSwitches, grouped model &
- *      per-fallback effort pickers, safety-net thresholds, live Circuit Breaker health table,
- *      and recent routing traces.
+ *   1. `conversation.composer.dock` — single-row compact bar with clickable native `/plan`
+ *      toggle pill, active model/effort, tripped-breaker indicator, and compact lock button.
+ *   2. `settings.section` — model role pickers, per-fallback effort manager, 4 core switches,
+ *      safety-net thresholds, persisted Circuit Breaker health ledger, and routing traces.
  */
 window.__ModuleLoader__.load({
   id: '@zhuyeqi/dsh-plugin-orchestrator',
@@ -23,56 +21,46 @@ window.__ModuleLoader__.load({
       zh: {
         nav: '模型编排',
         title: '模型编排器',
-        intro: '与 DSH 原生 /plan 深度融合，优先通过步级自适应思考保护 KV Cache，结合历史遥测熔断与原生 Subagent 自动选模。',
+        intro: '双向联动 DSH 原生「计划」模式：进入 /plan 自动用强模型规划，Approve 后确定性切换至 Executor 执行，出错自动升档或熔断降级。',
         statusRunning: '运行中',
         statusUnconfigured: '待选执行模型',
         statusDisabled: '已停用',
-        dockPlan: 'Plan /plan',
-        dockExecute: 'Execute 快模',
-        dockAdaptiveBurst: '保缓存降思考',
-        dockEscalated: '报错升级',
-        dockIdle: '待命',
-        dockLocked: '已锁强模',
-        dockUnconfigured: '未设执行模型',
+        healthAllOk: '节点正常',
+        healthOpenBadge: '{n} 熔断',
+        dockPlanActive: '● 计划',
+        dockPlanIdle: '○ 计划',
+        dockExecute: '● 执行',
+        dockEscalated: '● 升级',
+        dockLocked: '● 已锁',
         dockDisabled: '编排已关',
-        dockSaved: '分流 {n} · 缓存 {hit}% · 省 ~{pct}%',
-        dockCacheOnly: '缓存命中 {hit}%',
-        dockReady: '就绪',
-        dockBreakerWarn: '{n} 节点熔断',
-        dockLock: '锁定强模型',
-        dockUnlock: '恢复编排',
-        kpiSavedTitle: '估算节省与缓存命中',
-        kpiSavedSub: '{offloaded}/{calls} 步分流 · 缓存命中 {hit}%',
-        kpiOffloadTitle: '已分流 Token',
-        kpiOffloadSub: 'Executor {eTok} · Explorer {xTok}',
-        kpiHealthTitle: '节点健康度',
-        kpiHealthOk: '全部正常',
-        kpiHealthOpen: '{n} 个熔断中',
-        kpiHealthSub: '已监测 {total} 个模型（Planner {pCalls} 次调用）',
-        resetStats: '清零统计',
+        dockPlanTitle: '点击一键切换 DSH 原生计划模式',
+        dockBreakerWarn: '● {n} 熔断',
+        dockLockShort: '锁',
+        dockUnlockShort: '解',
+        dockLockTitle: '锁定强模型（暂停自动切模）',
+        dockUnlockTitle: '恢复模型编排',
         resetHealth: '重置熔断',
         cardCoreTitle: '核心控制开关',
         enabled: '启用智能编排',
-        enabledDesc: '接管原生 /plan 切换、步级自适应思考、原生 Subagent 选模与熔断降级。',
-        adaptiveEffort: '确定性思考档位联动（优先保缓存）',
-        adaptiveEffortDesc: '/plan 内用强档；Approve 后保缓存优先同模降档；工具首次报错原地升一档自愈，连续报错切回强模（零启发式猜测）。',
+        enabledDesc: '联动原生 /plan、原生 Subagent 自动选模、报错自愈与熔断降级。',
+        adaptiveEffort: '确定性报错升档自愈',
+        adaptiveEffortDesc: '/plan 内用强档；工具首次报错时原地升一档思考自愈，连续报错则切回强模型。',
         circuitBreaker: '基于历史遥测的健康熔断器',
         circuitBreakerDesc: '节点连续限流/超时自动冷却跳过，优先路由健康备选，冷却后单探针自动恢复。',
         routeSubagents: '自动优化原生 Subagent 选模',
-        routeSubagentsDesc: '自动识别探索类/读写类原生子代理，分别分流到 Explorer 与 Executor。',
+        routeSubagentsDesc: '自动识别只读探索与读写型原生子代理，分别分流到 Explorer 与 Executor。',
         cardModelsTitle: '模型角色与降级链',
-        flowPlanner: 'Planner · 原生 /plan 强模',
-        flowAdaptive: '自适应降思考 (保缓存)',
-        flowExecutor: 'Executor · 执行阶段',
+        flowPlanner: 'Planner · 原生 /plan',
+        flowExecutor: 'Executor · Approve 后确定性切换',
         flowExplorer: 'Explorer · 原生只读 Subagent',
         executorLabel: 'Executor 执行模型',
-        executorHint: '在 /plan 批准执行且净收益划算时启用，并负责读写型原生 Subagent。',
-        executorUnset: '未配置（仅执行自适应思考与熔断）',
+        executorHint: '在 /plan 批准执行时确定性切换为此模型，并负责读写型原生 Subagent。',
+        executorUnset: '未配置（仅使用主模型与报错升档）',
         explorerLabel: 'Explorer 探索模型（可选）',
         explorerHint: '专供只读/调研型原生 Subagent；跟随默认时自动复用 Executor。',
         explorerFollow: '跟随 Executor（默认）',
         plannerEffortLabel: 'Planner 思考档位',
-        plannerEffortHint: '留空默认沿用对话栏自选并在 /plan 时采用 auto-high；自适应档位会自动匹配各模型能力。',
+        plannerEffortHint: '留空默认沿用对话栏自选并在 /plan 时采用 auto-high；自适应档位自动匹配各模型上限。',
         effortLabel: '思考档位',
         effortDefault: '沿用默认',
         effortFollowExec: '跟随 Executor 默认',
@@ -100,7 +88,7 @@ window.__ModuleLoader__.load({
         moveUp: '上移',
         moveDown: '下移',
         remove: '移除',
-        advTitle: '安全网阈值与模型健康账本',
+        advTitle: '安全网阈值与实时健康账本',
         advSub: '最大执行步数 · 连续报错升级 · 各模型实时熔断与返工遥测',
         advThresholds: '安全网与 Subagent 覆盖',
         advHealth: '实时模型健康账本（持久化保存）',
@@ -122,20 +110,14 @@ window.__ModuleLoader__.load({
         saveFailed: '宿主未接受这些值，已保留供修改。',
         unavailable: '该插件当前未加载，暂时无法配置。',
         readOnly: '本部署的设置为只读。',
-        reasonUnconfigured: '未设 Executor · 仅自适应模式',
+        reasonUnconfigured: '未设 Executor · 保持主模型',
         reasonDisabled: '编排器已停用',
         reasonLocked: '当前会话已锁定强模型',
-        reasonSameModel: '与主模型相同 · 同模降思考',
         reasonPlanEnter: '进入原生 /plan · 强模型规划',
         reasonPlanTurn: '原生 /plan 会话 · 强模型',
+        reasonPlanApproved: '/plan 已批准 · 切换至 Executor',
+        reasonDockToggle: 'Dock 一键切换原生 /plan',
         reasonAdaptiveUp: '首次报错 · 同模升一档思考自愈',
-        reasonCacheSwitch: '/plan 批准 · 成本精算切到 Execute',
-        reasonCacheCold: '/plan 批准 · 主模缓存已冷切 Execute',
-        reasonCacheNoSupport: '/plan 批准 · 无服务端缓存切 Execute',
-        reasonCacheShort: '/plan 批准 · 短上下文直切 Execute',
-        reasonCacheKeepLow: '/plan 批准 · 保 KV Cache 同模降思考',
-        reasonCacheKeep: '/plan 批准 · 切模不划算留守主模',
-        reasonSelfTuneRework: '自校准 · 执行模型返工率过高，留守主模',
         reasonSubExplorer: '只读原生 Subagent → Explorer',
         reasonSubExecutor: '读写原生 Subagent → Executor',
         reasonSubPreserve: '保留显式指定的 Subagent 模型',
@@ -146,56 +128,46 @@ window.__ModuleLoader__.load({
       en: {
         nav: 'Orchestrator',
         title: 'Model Orchestrator',
-        intro: 'Deeply integrated with DSH native /plan. Prioritizes KV-cache-preserving adaptive effort, backed by telemetry circuit breaking and native subagent auto-routing.',
+        intro: 'Bidirectional DSH native /plan integration: plans with strong effort in /plan, deterministically switches to Executor after Approve, with error auto-escalation and circuit-broken fallbacks.',
         statusRunning: 'Active',
         statusUnconfigured: 'Select Executor',
         statusDisabled: 'Disabled',
-        dockPlan: 'Plan /plan',
-        dockExecute: 'Execute',
-        dockAdaptiveBurst: 'Adaptive Cache',
-        dockEscalated: 'Escalated',
-        dockIdle: 'Idle',
-        dockLocked: 'Locked',
-        dockUnconfigured: 'Executor Unset',
-        dockDisabled: 'Disabled',
-        dockSaved: '{n} offloaded · {hit}% cache · ~{pct}% saved',
-        dockCacheOnly: '{hit}% cache hit',
-        dockReady: 'Ready',
-        dockBreakerWarn: '{n} open',
-        dockLock: 'Lock Strong',
-        dockUnlock: 'Resume',
-        kpiSavedTitle: 'Savings & Cache Hit',
-        kpiSavedSub: '{offloaded}/{calls} offloaded · {hit}% cache',
-        kpiOffloadTitle: 'Offloaded Tokens',
-        kpiOffloadSub: 'Executor {eTok} · Explorer {xTok}',
-        kpiHealthTitle: 'Node Health',
-        kpiHealthOk: 'All Healthy',
-        kpiHealthOpen: '{n} Circuit Open',
-        kpiHealthSub: '{total} models tracked ({pCalls} Planner calls)',
-        resetStats: 'Reset Stats',
+        healthAllOk: 'Healthy',
+        healthOpenBadge: '{n} open',
+        dockPlanActive: '● Plan',
+        dockPlanIdle: '○ Plan',
+        dockExecute: '● Exec',
+        dockEscalated: '● Escalated',
+        dockLocked: '● Locked',
+        dockDisabled: 'Off',
+        dockPlanTitle: 'Click to toggle DSH native /plan mode',
+        dockBreakerWarn: '● {n} open',
+        dockLockShort: 'Lock',
+        dockUnlockShort: 'Unlock',
+        dockLockTitle: 'Lock primary strong model',
+        dockUnlockTitle: 'Resume orchestration',
         resetHealth: 'Reset Breakers',
         cardCoreTitle: 'Core Controls',
         enabled: 'Enable Model Orchestrator',
-        enabledDesc: 'Syncs with native /plan, step-level adaptive effort, native subagent routing, and circuit breaking.',
-        adaptiveEffort: 'Deterministic Event Effort Scaling (Cache First)',
-        adaptiveEffortDesc: 'Uses strong effort in /plan, keeps Planner at lower effort after Approve when cache is warm, bumps +1 tier on first tool error, and escalates on repeated failures (zero heuristics).',
+        enabledDesc: 'Links native /plan, native subagent routing, error recovery, and circuit breaking.',
+        adaptiveEffort: 'Error-Triggered Effort Self-Healing',
+        adaptiveEffortDesc: 'Uses strong effort in /plan; bumps +1 tier on first tool error and escalates to Planner on repeated errors.',
         circuitBreaker: 'Telemetry Circuit Breaker',
-        circuitBreakerDesc: 'Automatically cools down repeatedly failing models, routes around them, and recovers via single-probe checks.',
+        circuitBreakerDesc: 'Automatically cools down failing models, skips open nodes, and recovers via single-probe checks.',
         routeSubagents: 'Auto-route native subagents',
         routeSubagentsDesc: 'Route read-only/research subagents to Explorer and write subagents to Executor.',
         cardModelsTitle: 'Model Roles & Fallback Chain',
         flowPlanner: 'Planner · Native /plan',
-        flowAdaptive: 'Adaptive Effort (Keep Cache)',
-        flowExecutor: 'Executor · Approved Plan',
+        flowExecutor: 'Executor · After Approve',
         flowExplorer: 'Explorer · Read-only Subagents',
         executorLabel: 'Executor Model',
-        executorHint: 'Used after /plan approval when net-profitable, and for write subagents.',
-        executorUnset: 'Unset (adaptive effort & circuit breaker only)',
+        executorHint: 'Deterministically selected after /plan approval and for write subagents.',
+        executorUnset: 'Unset (primary model & error scaling only)',
         explorerLabel: 'Explorer Model (Optional)',
         explorerHint: 'Used for read-only/research subagents; falls back to Executor when unset.',
         explorerFollow: 'Follow Executor (default)',
         plannerEffortLabel: 'Planner Reasoning Effort',
-        plannerEffortHint: 'Empty inherits composer selection (uses auto-high inside /plan); adaptive presets auto-map per model.',
+        plannerEffortHint: 'Empty inherits composer choice (uses auto-high inside /plan); adaptive presets auto-map per model.',
         effortLabel: 'Reasoning Effort',
         effortDefault: 'Default',
         effortFollowExec: 'Follow Executor',
@@ -245,20 +217,14 @@ window.__ModuleLoader__.load({
         saveFailed: 'The deployment did not accept these values; they were left for you to correct.',
         unavailable: 'This plugin is not loaded, so it cannot be configured right now.',
         readOnly: 'This deployment stores settings read-only.',
-        reasonUnconfigured: 'Executor unset · Adaptive only',
+        reasonUnconfigured: 'Executor unset · Kept primary',
         reasonDisabled: 'Orchestrator disabled',
         reasonLocked: 'Session locked to Planner',
-        reasonSameModel: 'Same as primary model · Effort lowered',
         reasonPlanEnter: 'Native /plan · Strong Planner',
         reasonPlanTurn: 'Native /plan active · Planner',
+        reasonPlanApproved: '/plan approved -> Executor',
+        reasonDockToggle: 'Dock toggled native /plan',
         reasonAdaptiveUp: 'Adaptive · +1 tier on tool error',
-        reasonCacheSwitch: '/plan approved · Switched to Execute',
-        reasonCacheCold: '/plan approved · Planner cold -> Execute',
-        reasonCacheNoSupport: '/plan approved · No provider cache -> Execute',
-        reasonCacheShort: '/plan approved · Short context -> Execute',
-        reasonCacheKeepLow: '/plan approved · Kept KV cache (lower effort)',
-        reasonCacheKeep: '/plan approved · Preserved Planner KV cache',
-        reasonSelfTuneRework: 'Self-tuning · Executor rework too high, kept Planner',
         reasonSubExplorer: 'Read-only subagent -> Explorer',
         reasonSubExecutor: 'Write subagent -> Executor',
         reasonSubPreserve: 'Preserved explicit subagent model',
@@ -272,17 +238,10 @@ window.__ModuleLoader__.load({
       'bypass:executor-unconfigured': 'reasonUnconfigured',
       'bypass:disabled': 'reasonDisabled',
       'bypass:session-locked': 'reasonLocked',
-      'bypass:same-as-main-model': 'reasonSameModel',
       'native-plan:enter': 'reasonPlanEnter',
       'native-plan:turn': 'reasonPlanTurn',
-      'adaptive:same-model-low-effort': 'reasonSameModel',
-      'cache-guard:net-savings-switch': 'reasonCacheSwitch',
-      'cache-guard:planner-cold-switch': 'reasonCacheCold',
-      'cache-guard:no-provider-cache-switch': 'reasonCacheNoSupport',
-      'cache-guard:short-context-switch': 'reasonCacheShort',
-      'cache-guard:preserve-cache-low-effort': 'reasonCacheKeepLow',
-      'cache-guard:preserve-planner-cache': 'reasonCacheKeep',
-      'self-tuning:executor-high-rework': 'reasonSelfTuneRework',
+      'native-plan:approved': 'reasonPlanApproved',
+      'native-plan:dock-toggle': 'reasonDockToggle',
       'subagent:explorer': 'reasonSubExplorer',
       'subagent:executor': 'reasonSubExecutor',
       'subagent:preserve-explicit-model': 'reasonSubPreserve',
@@ -292,13 +251,6 @@ window.__ModuleLoader__.load({
 
     function fill(template, vars) {
       return String(template).replace(/\{(\w+)\}/g, (whole, key) => (key in vars ? String(vars[key]) : whole));
-    }
-
-    function formatTokens(n) {
-      const val = Number(n) || 0;
-      if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
-      if (val >= 1_000) return `${(val / 1_000).toFixed(1)}K`;
-      return String(val);
     }
 
     function formatReason(reason, t) {
@@ -444,6 +396,20 @@ window.__ModuleLoader__.load({
         }
       },
 
+      async togglePlanMode(sessionId, active) {
+        if (!sessionId || typeof fetch !== 'function') return;
+        try {
+          const res = await fetch('/orchestrator/plan-mode', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, active: Boolean(active) }),
+          });
+          if (!res.ok) return;
+          this.snapshot = await res.json();
+          this.emit();
+        } catch { /* noop */ }
+      },
+
       async toggleLock(sessionId, locked) {
         if (!sessionId || typeof fetch !== 'function') return;
         try {
@@ -455,14 +421,6 @@ window.__ModuleLoader__.load({
           if (!res.ok) return;
           this.snapshot = await res.json();
           this.emit();
-        } catch { /* noop */ }
-      },
-
-      async resetStats() {
-        if (typeof fetch !== 'function') return;
-        try {
-          await fetch('/orchestrator/reset-stats', { method: 'POST' });
-          await this.refresh();
         } catch { /* noop */ }
       },
 
@@ -492,7 +450,7 @@ window.__ModuleLoader__.load({
     // ---- Native DSH-token CSS ----------------------------------------------
 
     const CSS = `
-.orch-dock{display:flex;align-items:center;gap:8px;padding:4px 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.26));border-radius:999px;background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.05));color:var(--dsw-alias-label-secondary,inherit);font:inherit;font-size:12px;line-height:18px;max-width:100%;flex-wrap:wrap}
+.orch-dock{box-sizing:border-box;display:inline-flex;align-items:center;gap:6px;height:28px;padding:3px 8px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.26));border-radius:999px;background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.05));color:var(--dsw-alias-label-secondary,inherit);font:inherit;font-size:12px;line-height:18px;max-width:100%;flex-wrap:nowrap;white-space:nowrap}
 .orch-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-weight:500;font-size:11px;line-height:16px;white-space:nowrap}
 .orch-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
 .orch-badge-plan{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#0284c7) 14%,transparent);color:var(--dsw-alias-state-business-primary,#0284c7)}
@@ -500,8 +458,12 @@ window.__ModuleLoader__.load({
 .orch-badge-review{background:color-mix(in srgb,var(--dsw-alias-state-warn-label,#d97706) 16%,transparent);color:var(--dsw-alias-state-warn-label,#d97706)}
 .orch-badge-locked{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 14%,transparent);color:var(--dsw-alias-state-error-primary,#dc2626)}
 .orch-badge-muted{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-secondary,inherit)}
-.orch-model{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary,inherit);white-space:nowrap}
-.orch-saved{white-space:nowrap;font-variant-numeric:tabular-nums;font-size:12px;color:var(--dsw-alias-label-tertiary,inherit)}
+.orch-plan-btn{box-sizing:border-box;appearance:none;border:0;display:inline-flex;align-items:center;gap:4px;height:21px;padding:0 8px;border-radius:999px;font:inherit;font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:filter 120ms ease}
+.orch-plan-btn:hover:not(:disabled){filter:brightness(0.95)}
+.orch-plan-btn:disabled{cursor:default;opacity:.75}
+.orch-model{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-primary,inherit);white-space:nowrap;max-width:150px;overflow:hidden;text-overflow:ellipsis}
+.orch-dock-lock{box-sizing:border-box;appearance:none;display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 7px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.32));border-radius:999px;background:transparent;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;flex:none}
+.orch-dock-lock:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1))}
 .orch-btn{box-sizing:border-box;appearance:none;display:inline-flex;align-items:center;justify-content:center;height:28px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.32));border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:12px;line-height:18px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background 120ms ease}
 .orch-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1))}
 .orch-btn-primary{background:var(--dsw-alias-brand-primary,#4d6bfe);border-color:var(--dsw-alias-brand-primary,#4d6bfe);color:#fff}
@@ -518,15 +480,6 @@ window.__ModuleLoader__.load({
 .orch-head-actions{display:flex;align-items:center;gap:8px}
 .orch-heading{margin:0;font-size:18px;line-height:26px;font-weight:500;color:var(--dsw-alias-label-primary,inherit)}
 .orch-intro{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary,inherit)}
-
-.orch-kpi-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-@media (max-width:600px){.orch-kpi-grid{grid-template-columns:1fr}}
-.orch-kpi{padding:12px 14px;border-radius:var(--dsw-radius-lg,12px);border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.2));background:var(--dsw-alias-bg-module-platform,var(--dsh-alias-fill-secondary,rgba(128,128,128,.04)));display:flex;flex-direction:column;gap:4px}
-.orch-kpi-title{font-size:12px;line-height:18px;font-weight:500;color:var(--dsw-alias-label-tertiary,inherit)}
-.orch-kpi-value{font-size:20px;line-height:26px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary,inherit)}
-.orch-kpi-accent{color:var(--dsw-alias-state-success-primary,var(--dsw-alias-brand-primary,#059669))}
-.orch-kpi-warn{color:var(--dsw-alias-state-error-primary,#dc2626)}
-.orch-kpi-sub{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,inherit);font-variant-numeric:tabular-nums}
 
 .orch-card{border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.22));border-radius:var(--dsw-radius-lg,12px);padding:14px 16px;display:flex;flex-direction:column;gap:14px;background:var(--dsw-alias-bg-module-platform,var(--dsh-alias-fill-secondary,transparent))}
 .orch-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:14px;line-height:22px;font-weight:500;color:var(--dsw-alias-label-primary,inherit)}
@@ -926,7 +879,7 @@ window.__ModuleLoader__.load({
       ]);
     }
 
-    // ---- Dock component ----------------------------------------------------
+    // ---- Single-row Dock component -----------------------------------------
 
     function extractSessionHint(props) {
       if (props?.sessionId) return String(props.sessionId);
@@ -944,7 +897,18 @@ window.__ModuleLoader__.load({
     function OrchestratorDock(props) {
       ensureStyles();
       const { t } = props;
+      const rawPlanProjection = typeof props.useProjection === 'function'
+        ? props.useProjection('plan')
+        : undefined;
+      const hasLivePlan = rawPlanProjection !== undefined
+        && rawPlanProjection !== null
+        && typeof rawPlanProjection.active === 'boolean';
+      const livePlanActive = hasLivePlan
+        ? Boolean(rawPlanProjection.pending ? !rawPlanProjection.active : rawPlanProjection.active)
+        : null;
+
       const [snap, setSnap] = React.useState(statusStore.snapshot);
+      const [toggling, setToggling] = React.useState(false);
       const hint = extractSessionHint(props);
 
       React.useEffect(() => {
@@ -956,38 +920,31 @@ window.__ModuleLoader__.load({
       if (!snap) return null;
       if (!snap.enabled) {
         return h('div', { className: 'orch-dock' }, [
-          h('span', { key: 'b', className: 'orch-badge orch-badge-muted' }, [
-            h('span', { key: 'd', className: 'orch-dot' }),
-            t('dockDisabled'),
-          ]),
+          h('span', { key: 'b', className: 'orch-badge orch-badge-muted' }, t('dockDisabled')),
         ]);
       }
 
       const sess = snap.session;
       const sessionId = sess?.sessionId || hint || snap.activeSessionId || '';
       const locked = Boolean(sess?.locked);
-      const phase = sess?.phase || 'idle';
+      const rawPhase = sess?.phase || 'idle';
+      const isPlanActive = livePlanActive !== null ? livePlanActive : Boolean(sess?.nativePlanActive);
+      const phase = isPlanActive ? 'plan' : (rawPhase === 'plan' ? 'idle' : rawPhase);
 
-      let badgeClass = 'orch-badge orch-badge-muted';
-      let badgeText = t('dockIdle');
+      let planBtnClass = 'orch-plan-btn orch-badge-muted';
+      let planBtnText = t('dockPlanIdle');
       if (locked) {
-        badgeClass = 'orch-badge orch-badge-locked';
-        badgeText = t('dockLocked');
-      } else if (phase === 'plan') {
-        badgeClass = 'orch-badge orch-badge-plan';
-        badgeText = t('dockPlan');
+        planBtnClass = 'orch-plan-btn orch-badge-locked';
+        planBtnText = t('dockLocked');
+      } else if (isPlanActive) {
+        planBtnClass = 'orch-plan-btn orch-badge-plan';
+        planBtnText = t('dockPlanActive');
       } else if (phase === 'execute') {
-        badgeClass = 'orch-badge orch-badge-exec';
-        badgeText = t('dockExecute');
-      } else if (phase === 'adaptive-burst') {
-        badgeClass = 'orch-badge orch-badge-plan';
-        badgeText = t('dockAdaptiveBurst');
+        planBtnClass = 'orch-plan-btn orch-badge-exec';
+        planBtnText = t('dockExecute');
       } else if (phase === 'escalated') {
-        badgeClass = 'orch-badge orch-badge-review';
-        badgeText = t('dockEscalated');
-      } else if (!snap.configured) {
-        badgeClass = 'orch-badge orch-badge-muted';
-        badgeText = t('dockUnconfigured');
+        planBtnClass = 'orch-plan-btn orch-badge-review';
+        planBtnText = t('dockEscalated');
       }
 
       const target = sess?.activeTarget;
@@ -998,37 +955,48 @@ window.__ModuleLoader__.load({
       const healthList = Array.isArray(snap.modelHealth) ? snap.modelHealth : [];
       const openCount = healthList.filter((m) => m.state === 'open').length;
 
-      const savings = snap.savings || { offloadedCalls: 0, savedPercent: 0, cacheHitRatePct: 0 };
-      const savingsText = savings.offloadedCalls > 0
-        ? fill(t('dockSaved'), {
-            n: savings.offloadedCalls,
-            hit: savings.cacheHitRatePct || 0,
-            pct: savings.savedPercent || 0,
-          })
-        : (savings.cacheHitRatePct > 0
-            ? fill(t('dockCacheOnly'), { hit: savings.cacheHitRatePct })
-            : t('dockReady'));
+      const handlePlanToggle = async () => {
+        if (!sessionId || locked || toggling) return;
+        setToggling(true);
+        try {
+          if (typeof props.toggleNativePlan === 'function') {
+            await props.toggleNativePlan(!isPlanActive);
+          } else {
+            await statusStore.togglePlanMode(sessionId, !isPlanActive);
+          }
+        } finally {
+          setToggling(false);
+        }
+      };
 
       return h('div', { className: 'orch-dock' }, [
-        h('span', { key: 'b', className: badgeClass }, [
-          h('span', { key: 'd', className: 'orch-dot' }),
-          badgeText,
-        ]),
-        modelLabel ? h('span', { key: 'm', className: 'orch-model', title: target ? `${target.provider}/${target.model}` : '' }, modelLabel) : null,
-        openCount > 0
-          ? h('span', { key: 'cb', className: 'orch-badge orch-badge-locked' }, [
-              h('span', { key: 'd', className: 'orch-dot' }),
-              fill(t('dockBreakerWarn'), { n: openCount }),
-            ])
+        h('button', {
+          key: 'plan',
+          type: 'button',
+          className: planBtnClass,
+          title: t('dockPlanTitle'),
+          disabled: toggling || !sessionId || locked,
+          onClick: () => void handlePlanToggle(),
+        }, planBtnText),
+        modelLabel
+          ? h('span', {
+              key: 'm',
+              className: 'orch-model',
+              title: target ? `${target.provider}/${target.model}${target.reasoningEffort ? `@${target.reasoningEffort}` : ''}` : '',
+            }, modelLabel)
           : null,
-        h('span', { key: 's', className: 'orch-saved' }, savingsText),
+        openCount > 0
+          ? h('span', { key: 'cb', className: 'orch-badge orch-badge-locked' }, fill(t('dockBreakerWarn'), { n: openCount }))
+          : null,
         sessionId
           ? h('button', {
               key: 'lock',
               type: 'button',
-              className: 'orch-btn',
+              className: 'orch-dock-lock',
+              title: locked ? t('dockUnlockTitle') : t('dockLockTitle'),
+              'aria-label': locked ? t('dockUnlockTitle') : t('dockLockTitle'),
               onClick: () => void statusStore.toggleLock(sessionId, !locked),
-            }, locked ? t('dockUnlock') : t('dockLock'))
+            }, locked ? t('dockUnlockShort') : t('dockLockShort'))
           : null,
       ]);
     }
@@ -1049,10 +1017,6 @@ window.__ModuleLoader__.load({
       const disabled = !shell.writable || shell.saving;
       const isEnabled = formState.enabled?.text !== 'false';
 
-      const sav = statusSnap?.savings || {
-        calls: 0, offloadedCalls: 0, offloadedTokens: 0, savedPercent: 0, cacheHitRatePct: 0,
-        plannerCalls: 0, plannerTokens: 0, executorCalls: 0, executorTokens: 0, explorerCalls: 0, explorerTokens: 0,
-      };
       const models = Array.isArray(statusSnap?.availableModels) ? statusSnap.availableModels : [];
       const modelGroups = groupModelsByProvider(models);
       const healthList = Array.isArray(statusSnap?.modelHealth) ? statusSnap.modelHealth : [];
@@ -1169,15 +1133,22 @@ window.__ModuleLoader__.load({
         statusBadgeText = t('statusUnconfigured');
       }
 
+      const healthBadgeClass = openBreakers > 0 ? 'orch-badge orch-badge-locked' : 'orch-badge orch-badge-plan';
+      const healthBadgeText = openBreakers > 0 ? fill(t('healthOpenBadge'), { n: openBreakers }) : t('healthAllOk');
+
       return h('div', { className: 'orch-section' }, [
         // Header
         h('div', { key: 'head', className: 'orch-head' }, [
           h('div', { key: 'hr', className: 'orch-head-row' }, [
-            h('div', { key: 'tl', style: { display: 'flex', alignItems: 'center', gap: '10px' } }, [
+            h('div', { key: 'tl', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } }, [
               h('h2', { key: 'h', className: 'orch-heading' }, t('title')),
               h('span', { key: 'sb', className: statusBadgeClass }, [
                 h('span', { key: 'd', className: 'orch-dot' }),
                 statusBadgeText,
+              ]),
+              h('span', { key: 'hb', className: healthBadgeClass }, [
+                h('span', { key: 'd', className: 'orch-dot' }),
+                healthBadgeText,
               ]),
             ]),
             h('div', { key: 'acts', className: 'orch-head-actions' }, [
@@ -1187,48 +1158,9 @@ window.__ModuleLoader__.load({
                 className: 'orch-btn',
                 onClick: () => void statusStore.resetHealth(),
               }, t('resetHealth')),
-              h('button', {
-                key: 'rs',
-                type: 'button',
-                className: 'orch-btn',
-                onClick: () => void statusStore.resetStats(),
-              }, t('resetStats')),
             ]),
           ]),
           h('p', { key: 'i', className: 'orch-intro' }, t('intro')),
-        ]),
-
-        // KPI Metric Tiles
-        h('div', { key: 'kpis', className: 'orch-kpi-grid' }, [
-          h('div', { key: 'k1', className: 'orch-kpi' }, [
-            h('span', { key: 't', className: 'orch-kpi-title' }, t('kpiSavedTitle')),
-            h('span', { key: 'v', className: 'orch-kpi-value orch-kpi-accent' },
-              sav.offloadedCalls > 0 ? `${sav.savedPercent}%` : `${sav.cacheHitRatePct || 0}%`),
-            h('span', { key: 's', className: 'orch-kpi-sub' }, fill(t('kpiSavedSub'), {
-              offloaded: sav.offloadedCalls,
-              calls: sav.calls,
-              hit: sav.cacheHitRatePct || 0,
-            })),
-          ]),
-          h('div', { key: 'k2', className: 'orch-kpi' }, [
-            h('span', { key: 't', className: 'orch-kpi-title' }, t('kpiOffloadTitle')),
-            h('span', { key: 'v', className: 'orch-kpi-value' }, formatTokens(sav.offloadedTokens)),
-            h('span', { key: 's', className: 'orch-kpi-sub' }, fill(t('kpiOffloadSub'), {
-              eTok: formatTokens(sav.executorTokens),
-              xTok: formatTokens(sav.explorerTokens),
-            })),
-          ]),
-          h('div', { key: 'k3', className: 'orch-kpi' }, [
-            h('span', { key: 't', className: 'orch-kpi-title' }, t('kpiHealthTitle')),
-            h('span', {
-              key: 'v',
-              className: `orch-kpi-value ${openBreakers > 0 ? 'orch-kpi-warn' : 'orch-kpi-accent'}`,
-            }, openBreakers > 0 ? fill(t('kpiHealthOpen'), { n: openBreakers }) : t('kpiHealthOk')),
-            h('span', { key: 's', className: 'orch-kpi-sub' }, fill(t('kpiHealthSub'), {
-              total: healthList.length,
-              pCalls: sav.plannerCalls,
-            })),
-          ]),
         ]),
 
         // Settings Form
@@ -1246,28 +1178,14 @@ window.__ModuleLoader__.load({
           onSave: actions.save,
           onDiscard: actions.discard,
           children: [
-            // Card 1: Core Switches
+            // Card 1: Model Role Assignment & Fallbacks
             h('div', { key: 'c1', className: 'orch-card' }, [
-              h('div', { key: 'ch', className: 'orch-card-head' }, t('cardCoreTitle')),
-              switchRow('enabled', 'enabled', 'enabledDesc'),
-              h('div', { key: 'd1', className: 'orch-divider' }),
-              switchRow('adaptiveEffort', 'adaptiveEffort', 'adaptiveEffortDesc'),
-              h('div', { key: 'd2', className: 'orch-divider' }),
-              switchRow('circuitBreaker', 'circuitBreaker', 'circuitBreakerDesc'),
-              h('div', { key: 'd3', className: 'orch-divider' }),
-              switchRow('routeSubagents', 'routeSubagents', 'routeSubagentsDesc'),
-            ]),
-
-            // Card 2: Model Role Assignment & Fallbacks
-            h('div', { key: 'c2', className: 'orch-card' }, [
               h('div', { key: 'ch', className: 'orch-card-head' }, t('cardModelsTitle')),
               h('div', { key: 'flow', className: 'orch-flow' }, [
                 h('span', { key: 'p', className: 'orch-badge orch-badge-plan' }, t('flowPlanner')),
                 h('span', { key: 'a1', className: 'orch-flow-arrow' }, '->'),
-                h('span', { key: 'ad', className: 'orch-badge orch-badge-muted' }, t('flowAdaptive')),
-                h('span', { key: 'a2', className: 'orch-flow-arrow' }, '/'),
                 h('span', { key: 'e', className: 'orch-badge orch-badge-exec' }, t('flowExecutor')),
-                h('span', { key: 'a3', className: 'orch-flow-arrow' }, '·'),
+                h('span', { key: 'a2', className: 'orch-flow-arrow' }, '·'),
                 h('span', { key: 'x', className: 'orch-badge orch-badge-review' }, t('flowExplorer')),
               ]),
 
@@ -1312,7 +1230,7 @@ window.__ModuleLoader__.load({
                   : null,
               ]),
 
-              h('div', { key: 'd3', className: 'orch-divider' }),
+              h('div', { key: 'd1', className: 'orch-divider' }),
 
               // Explorer Picker + Effort
               h('div', { key: 'exp', className: 'orch-field' }, [
@@ -1355,7 +1273,7 @@ window.__ModuleLoader__.load({
                   : null,
               ]),
 
-              h('div', { key: 'd4', className: 'orch-divider' }),
+              h('div', { key: 'd2', className: 'orch-divider' }),
 
               // Fallback Chain Manager with per-entry effort picker
               h('div', { key: 'fb', className: 'orch-field' }, [
@@ -1434,7 +1352,7 @@ window.__ModuleLoader__.load({
                 }),
               ]),
 
-              h('div', { key: 'd5', className: 'orch-divider' }),
+              h('div', { key: 'd3', className: 'orch-divider' }),
 
               // Planner Effort Override
               h('div', { key: 'pe', className: 'orch-row' }, [
@@ -1448,6 +1366,18 @@ window.__ModuleLoader__.load({
                 ]),
                 h('div', { key: 'ctrl', style: { width: '230px', flex: 'none' } }, plannerEffortSelect('plannerReasoningEffort')),
               ]),
+            ]),
+
+            // Card 2: Core Switches
+            h('div', { key: 'c2', className: 'orch-card' }, [
+              h('div', { key: 'ch', className: 'orch-card-head' }, t('cardCoreTitle')),
+              switchRow('enabled', 'enabled', 'enabledDesc'),
+              h('div', { key: 'd1', className: 'orch-divider' }),
+              switchRow('adaptiveEffort', 'adaptiveEffort', 'adaptiveEffortDesc'),
+              h('div', { key: 'd2', className: 'orch-divider' }),
+              switchRow('circuitBreaker', 'circuitBreaker', 'circuitBreakerDesc'),
+              h('div', { key: 'd3', className: 'orch-divider' }),
+              switchRow('routeSubagents', 'routeSubagents', 'routeSubagentsDesc'),
             ]),
 
             // Disclosure 1: Safety Net & Live Health Ledger
@@ -1540,9 +1470,6 @@ window.__ModuleLoader__.load({
                           h('span', { key: 'm', className: 'orch-model' }, tr.target),
                           h('span', { key: 'r', className: 'orch-trace-reason', title: tr.reason }, formatReason(tr.reason, t)),
                         ]),
-                        tr.cacheBreakdown
-                          ? h('span', { key: 'pct', className: 'orch-small-badge' }, `est ${tr.cacheBreakdown.projectedSavingsPct}%`)
-                          : null,
                       ]);
                     }),
               ])
@@ -1595,11 +1522,36 @@ window.__ModuleLoader__.load({
       }
       const t = (key) => makeTranslator(currentLocale)(key);
 
+      let remoteCommands = (typeof ctx.get === 'function' ? (ctx.get('remote.commands') || ctx.get('remote')?.commands) : null) || ctx.remote?.commands || null;
+      if (!remoteCommands && typeof ctx.inject === 'function') {
+        ctx.inject(['remote.commands'], (rCtx) => {
+          remoteCommands = rCtx.remote?.commands || rCtx.get?.('remote.commands') || rCtx.get?.('remote')?.commands || null;
+        });
+      }
+
       ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
         name: 'conversation.composer.dock',
         id: 'orchestrator-dock',
         order: 6,
         label: () => t('nav'),
+        inject: (sessionId) => ({
+          sessionId,
+          toggleNativePlan: async (active) => {
+            const sid = sessionId || statusStore.snapshot?.session?.sessionId || statusStore.snapshot?.activeSessionId || '';
+            if (!sid) return false;
+            const cmds = remoteCommands || ctx.get?.('remote.commands') || ctx.get?.('remote')?.commands || ctx.remote?.commands;
+            if (cmds && typeof cmds.execute === 'function') {
+              try {
+                const res = await cmds.execute(sid, active ? '/plan' : '/plan off', []);
+                if (res?.ok !== false) {
+                  await statusStore.refresh();
+                  return true;
+                }
+              } catch { /* fallback to HTTP */ }
+            }
+            return statusStore.togglePlanMode(sid, active);
+          },
+        }),
       }, (slotProps) => h(OrchestratorDock, { ...(slotProps || {}), t })));
 
       const configForms = typeof ctx.get === 'function' ? ctx.get('configForms') : null;

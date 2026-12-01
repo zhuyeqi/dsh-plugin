@@ -13,7 +13,7 @@ import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-export const STATE_SCHEMA_VERSION = 2;
+export const STATE_SCHEMA_VERSION = 3;
 
 /** Resolve default persistent state path matching DSH's ~/.dsh/storages convention. */
 export function resolveDefaultStatePath() {
@@ -40,7 +40,7 @@ export function createStatePersistence({ filePath = resolveDefaultStatePath(), d
       const raw = readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(raw);
       const version = parsed?.schemaVersion;
-      if (!parsed || typeof parsed !== 'object' || (version !== 1 && version !== STATE_SCHEMA_VERSION)) {
+      if (!parsed || typeof parsed !== 'object' || (version !== 1 && version !== 2 && version !== STATE_SCHEMA_VERSION)) {
         logger?.warn?.(`orchestrator: ignoring incompatible persisted state at ${filePath}`);
         return null;
       }

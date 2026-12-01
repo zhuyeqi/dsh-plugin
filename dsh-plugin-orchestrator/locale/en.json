@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Model Orchestrator",
-    "description": "Lean DSH control plane with native /plan fusion, deterministic event-driven effort scaling, telemetry circuit breaker, and native subagent routing."
+    "description": "Bidirectional DSH native /plan fusion with deterministic Executor switching, error effort scaling, telemetry circuit breaking, and native subagent routing."
   }
 }

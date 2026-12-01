@@ -1,15 +1,14 @@
 /**
  * Focused DSH 0.2.x routing engine:
- *   1. Native `/plan` fusion (`planMode` / `plan/mode` transitions via `agent.model.select()`)
- *   2. Step-level Adaptive Reasoning Effort (prioritized before cross-model switches to save KV cache)
- *   3. Telemetry-driven Circuit Breaker + Self-Tuning fallback & capability guards
+ *   1. Native `/plan` bidirectional fusion (`planMode` / `plan/mode` transitions via `agent.model.select()`)
+ *   2. Deterministic Executor switching & error effort scaling (1st error +1 tier, consecutive error escalate)
+ *   3. Telemetry-driven Circuit Breaker + Fallback recovery & capability guards
  *   4. Native Subagent auto-routing (Explorer for read-only, Executor for edits)
  *
  * @module dsh-plugin-orchestrator/router
  */
 
 import { randomUUID } from 'node:crypto';
-import { evaluateSwitchCost } from './cache-guard.js';
 import { RECOVERABLE_ERROR_CODES } from './health.js';
 
 export const SYNTHETIC_FALLBACK_PREFIX = '[orchestrator:fallback]';
@@ -17,7 +16,6 @@ export const SYNTHETIC_FALLBACK_PREFIX = '[orchestrator:fallback]';
 const CAPABILITY_CACHE_TTL_MS = 60_000;
 const EXPLORER_PRESET_RE = /research|explore|search|read|inspect|audit|review|summar/i;
 
-const LOWER_EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium'];
 const EFFORT_RANK = new Map([
   ['off', 0],
   ['none', 0],
@@ -254,31 +252,6 @@ export function inspectSessionContext(agent) {
   };
 }
 
-function estimatePlanSteps(agent, rules) {
-  const cap = Math.max(1, Number(rules?.maxExecuteSteps) || 10);
-  const surface = typeof agent?.session?.deriveMessages === 'function'
-    ? agent.session.deriveMessages()
-    : (agent?.session?.messages ?? []);
-  if (!Array.isArray(surface)) return Math.min(cap, 4);
-
-  for (let i = surface.length - 1; i >= 0; i -= 1) {
-    const msg = surface[i];
-    if (msg?.role !== 'assistant') continue;
-    let text = '';
-    if (typeof msg.content === 'string') text = msg.content;
-    else if (Array.isArray(msg.content)) {
-      text = msg.content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
-    }
-    if (!text) break;
-    const numbered = text.match(/^\s*(?:\d+[.)]|[-*]\s+\[[ xX]?\])\s+/gm);
-    if (numbered && numbered.length >= 2) {
-      return Math.min(cap, Math.max(2, numbered.length));
-    }
-    break;
-  }
-  return Math.min(cap, 4);
-}
-
 function sameTarget(a, b) {
   if (!a || !b) return false;
   return a.provider === b.provider && a.model === b.model;
@@ -310,19 +283,6 @@ function readAgentCurrentSelection(agent) {
     return toSelectionObject(opts);
   }
   return null;
-}
-
-function findLowerEffort(info, currentEffort) {
-  const efforts = listSupportedEfforts(info);
-  if (efforts.length === 0) return undefined;
-
-  const curRank = EFFORT_RANK.get(currentEffort) ?? EFFORT_RANK.get(info?.reasoning?.defaultEffort) ?? 4;
-  for (const candidate of LOWER_EFFORT_ORDER) {
-    if (!efforts.includes(candidate)) continue;
-    const rank = EFFORT_RANK.get(candidate);
-    if (rank !== undefined && rank < curRank) return candidate;
-  }
-  return undefined;
 }
 
 function buildConfig(baseConfig, target) {
@@ -439,7 +399,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     }
   }
 
-  function recordDecision(session, { role, target, reason, action, cacheBreakdown = null, now, skipTrace = false }) {
+  function recordDecision(session, { role, target, reason, action, now, skipTrace = false }) {
     session.activeTarget = {
       provider: target.provider,
       model: target.model,
@@ -447,7 +407,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
       role,
     };
     session.lastDecisionReason = reason;
-    session.lastDecision = { role, target: `${target.provider}/${target.model}`, reason, action, cacheBreakdown };
+    session.lastDecision = { role, target: `${target.provider}/${target.model}`, reason, action };
     if (!skipTrace) {
       state.pushTrace({
         ts: now,
@@ -457,7 +417,6 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
         target: `${target.provider}/${target.model}`,
         reason,
         action,
-        cacheBreakdown,
       });
     }
   }
@@ -530,12 +489,12 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     };
   }
 
-  function applyPlannerOutcome(agent, session, baseline, rules, { reason, action = 'planner', overrideEffort = undefined, cacheBreakdown = null, now, skipTrace = false }) {
+  function applyPlannerOutcome(agent, session, baseline, rules, { reason, action = 'planner', overrideEffort = undefined, now, skipTrace = false }) {
     const target = makePlannerTarget(baseline, rules, overrideEffort, now);
     applySelectionToAgent(agent, session, target);
-    recordDecision(session, { role: 'planner', target, reason, action, cacheBreakdown, now, skipTrace });
+    recordDecision(session, { role: 'planner', target, reason, action, now, skipTrace });
     session._tracedSelectionTrigger = action;
-    return { role: 'planner', target, reason, action, cacheBreakdown };
+    return { role: 'planner', target, reason, action };
   }
 
   /**
@@ -545,6 +504,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     if (!agent?.id) return null;
     const rules = getRules();
     const { session, baseline } = ensureSessionAndBaseline(agent, true);
+    state.syncNativePlan(agent.id, true);
     if (!baseline) return null;
     if (!rules.enabled || session.locked) {
       return applyPlannerOutcome(agent, session, baseline, rules, {
@@ -565,18 +525,24 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
   }
 
   /**
-   * Native `/plan` exit (e.g. user approved `exit_plan_mode` or ran `/plan off`):
-   * run Cache Guard + Self-Tuning + Circuit Breaker to either switch to Executor or
-   * stay on Planner with downgraded effort to protect warm KV cache.
+   * Native `/plan` exit (e.g. user approved `exit_plan_mode` or toggled `/plan off`):
+   * deterministically switches to the user's configured healthy & capable Executor
+   * (honoring explicit model + reasoning effort, even when same-model effort overrides apply).
    */
   function onExitNativePlan({ agent, reason = 'native-plan:approved', now = Date.now() }) {
     if (!agent?.id) return null;
     const rules = getRules();
     const { session, baseline } = ensureSessionAndBaseline(agent, false);
-    if (!baseline) return null;
+    if (!baseline) {
+      state.syncNativePlan(agent.id, false);
+      return null;
+    }
 
     if (!rules.enabled || session.locked) {
-      session.nativePlanActive = false;
+      state.exitNativePlan(agent.id, {
+        switched: false,
+        reason: session.locked ? 'bypass:session-locked' : 'disabled',
+      });
       return applyPlannerOutcome(agent, session, baseline, rules, {
         reason: session.locked ? 'bypass:session-locked' : 'disabled',
         action: 'bypass',
@@ -587,7 +553,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
 
     const candidates = buildCandidates('executor', rules);
     if (candidates.length === 0) {
-      state.exitNativePlan(agent.id, { decision: 'stay-planner', reason: 'bypass:executor-unconfigured' });
+      state.exitNativePlan(agent.id, { switched: false, reason: 'bypass:executor-unconfigured' });
       return applyPlannerOutcome(agent, session, baseline, rules, {
         reason: 'bypass:executor-unconfigured',
         action: 'planner',
@@ -598,7 +564,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     const ctxInfo = inspectSessionContext(agent);
     const picked = selectHealthyCandidate(candidates, 0, { ...ctxInfo, rules, now });
     if (!picked.candidate) {
-      state.exitNativePlan(agent.id, { decision: 'stay-planner', reason: picked.rejectReason });
+      state.exitNativePlan(agent.id, { switched: false, reason: picked.rejectReason });
       return applyPlannerOutcome(agent, session, baseline, rules, {
         reason: picked.rejectReason,
         action: 'fallback-planner',
@@ -606,64 +572,27 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
       });
     }
 
-    const plannerInfo = getModelInfoSync(baseline.provider, baseline.model, now);
-    const currentEffort = readAgentCurrentSelection(agent)?.reasoningEffort || baseline.reasoningEffort;
-    const lowerEffort = findLowerEffort(plannerInfo, currentEffort);
-
-    const evaluation = evaluateSwitchCost({
-      contextTokens: ctxInfo.estimatedTokens,
-      expectedSteps: estimatePlanSteps(agent, rules),
-      requireReview: false,
-      tier: picked.candidate.role,
-      plannerTarget: baseline,
-      executorTarget: picked.candidate,
-      session,
-      rules,
-      health,
-      plannerCapabilities: { lowerEffort },
-      now,
-    });
-
     const cbNote = picked.skippedOpenKeys.length > 0
       ? `circuit-breaker:skipped(${picked.skippedOpenKeys.join(',')});`
       : '';
-
-    if (evaluation.decision === 'switch-executor') {
-      const fullReason = `${cbNote}${evaluation.reason}`;
-      state.exitNativePlan(agent.id, { decision: 'switch-executor', reason: fullReason });
-      session.fallbackIndex = picked.index;
-      applySelectionToAgent(agent, session, picked.candidate);
-      recordDecision(session, {
-        role: picked.candidate.role,
-        target: picked.candidate,
-        reason: fullReason,
-        action: 'execute-switch',
-        cacheBreakdown: evaluation.breakdown,
-        now,
-      });
-      session._tracedSelectionTrigger = 'execute-switch';
-      return {
-        role: picked.candidate.role,
-        target: picked.candidate,
-        reason: fullReason,
-        action: 'execute-switch',
-        cacheBreakdown: evaluation.breakdown,
-      };
-    }
-
-    const stayReason = `${cbNote}${evaluation.reason}`;
-    state.exitNativePlan(agent.id, {
-      decision: evaluation.decision,
-      downgradedEffort: evaluation.downgradedEffort,
-      reason: stayReason,
-    });
-    return applyPlannerOutcome(agent, session, baseline, rules, {
-      reason: stayReason,
-      action: evaluation.decision === 'stay-planner-low-effort' ? 'adaptive-effort-down' : 'planner',
-      overrideEffort: evaluation.downgradedEffort,
-      cacheBreakdown: evaluation.breakdown,
+    const fullReason = `${cbNote}${reason}`;
+    state.exitNativePlan(agent.id, { switched: true, reason: fullReason });
+    session.fallbackIndex = picked.index;
+    applySelectionToAgent(agent, session, picked.candidate);
+    recordDecision(session, {
+      role: picked.candidate.role,
+      target: picked.candidate,
+      reason: fullReason,
+      action: 'execute-switch',
       now,
     });
+    session._tracedSelectionTrigger = 'execute-switch';
+    return {
+      role: picked.candidate.role,
+      target: picked.candidate,
+      reason: fullReason,
+      action: 'execute-switch',
+    };
   }
 
   /**
@@ -678,6 +607,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     if (!baseline) return null;
 
     if (!rules.enabled || session.locked) {
+      state.syncNativePlan(agent.id, nativePlanActive);
       return applyPlannerOutcome(agent, session, baseline, rules, {
         reason: session.locked ? 'bypass:session-locked' : 'disabled',
         action: 'bypass',
@@ -752,7 +682,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
           now,
         });
       }
-      if (rules.adaptiveEffort && (session.phase === 'adaptive-burst' || session.phase === 'idle')) {
+      if (rules.adaptiveEffort && session.phase === 'idle') {
         return applyPlannerOutcome(agent, session, baseline, rules, {
           reason: `adaptive:restore-effort-on-errors(${session.consecutiveToolErrors})`,
           action: 'adaptive-effort-up',
@@ -949,7 +879,6 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
           target: actualTarget,
           reason: session.lastDecision?.reason || (role === 'planner' ? `phase:${session.phase}` : 'execute:step'),
           action: session.lastDecision?.action || (role === 'planner' ? 'planner' : 'execute-step'),
-          cacheBreakdown: session.lastDecision?.cacheBreakdown ?? null,
           now,
           skipTrace: alreadyTraced,
         });

@@ -1,6 +1,6 @@
 /**
- * Host HTTP routes for live status polling, one-click session locking,
- * stats/health reset, and dynamic DSH model discovery.
+ * Host HTTP routes for live status polling, bidirectional native `/plan` toggling,
+ * one-click session locking, health breaker reset, and dynamic DSH model discovery.
  *
  * @module dsh-plugin-orchestrator/routes
  */
@@ -73,7 +73,15 @@ export async function discoverAvailableModels(llm) {
 /**
  * Mount `/orchestrator/*` routes on `webServer` and return a single disposer.
  */
-export function mountOrchestratorRoutes(webServer, { state, getRules, getLlm, flushNow, onSessionLock }) {
+export function mountOrchestratorRoutes(webServer, {
+  state,
+  getRules,
+  getLlm,
+  flushNow,
+  onBeforeStatus,
+  onSessionLock,
+  onTogglePlanMode,
+}) {
   let cachedModels = [];
   let cachedModelsAt = 0;
 
@@ -104,9 +112,42 @@ export function mountOrchestratorRoutes(webServer, { state, getRules, getLlm, fl
           return;
         }
         const sessionId = parseUrl(req).searchParams.get('sessionId') ?? '';
+        onBeforeStatus?.(sessionId);
         const models = await getCachedModels();
-        const snap = state.getStatusSnapshot(sessionId, getRules(), models);
-        sendJson(res, 200, snap);
+        sendJson(res, 200, state.getStatusSnapshot(sessionId, getRules(), models));
+      },
+    }),
+
+    webServer.register({
+      kind: 'exact',
+      path: '/orchestrator/plan-mode',
+      handler: async (req, res) => {
+        if (req.method !== 'POST') {
+          res.writeHead(405, { allow: 'POST' });
+          res.end();
+          return;
+        }
+        try {
+          const body = await readJsonBody(req);
+          const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+          if (!sessionId || typeof body?.active !== 'boolean') {
+            sendJson(res, 400, { error: 'sessionId and boolean active are required' });
+            return;
+          }
+          const result = await onTogglePlanMode?.(sessionId, body.active);
+          if (!result?.ok) {
+            sendJson(res, 503, { ok: false, error: result?.error || 'planMode unavailable' });
+            return;
+          }
+          flushNow?.();
+          sendJson(res, 200, {
+            ok: true,
+            outcome: result.outcome,
+            ...state.getStatusSnapshot(sessionId, getRules(), await getCachedModels()),
+          });
+        } catch (error) {
+          sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+        }
       },
     }),
 
@@ -134,21 +175,6 @@ export function mountOrchestratorRoutes(webServer, { state, getRules, getLlm, fl
         } catch (error) {
           sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
         }
-      },
-    }),
-
-    webServer.register({
-      kind: 'exact',
-      path: '/orchestrator/reset-stats',
-      handler: async (req, res) => {
-        if (req.method !== 'POST') {
-          res.writeHead(405, { allow: 'POST' });
-          res.end();
-          return;
-        }
-        state.resetStats();
-        flushNow?.();
-        sendJson(res, 200, { ok: true });
       },
     }),
 

@@ -2,7 +2,7 @@
   "name": "@zhuyeqi/dsh-plugin-orchestrator",
   "version": "0.2.0",
   "private": true,
-  "description": "Lean DSH 0.2.x model/effort/health control plane: native /plan fusion, step-level adaptive reasoning effort, telemetry circuit breaker, and native subagent auto-routing.",
+  "description": "Ultra-lean DSH 0.2.x control plane: bidirectional native /plan fusion, deterministic Executor & error effort scaling, telemetry circuit breaker, and native subagent routing.",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -10,7 +10,6 @@
     "./client": "./client.js",
     "./state": "./state.js",
     "./persistence": "./persistence.js",
-    "./cache-guard": "./cache-guard.js",
     "./health": "./health.js",
     "./router": "./router.js",
     "./routes": "./routes.js",
@@ -23,7 +22,6 @@
     "index.js",
     "state.js",
     "persistence.js",
-    "cache-guard.js",
     "health.js",
     "router.js",
     "routes.js",
@@ -45,6 +43,7 @@
       "platform": "web",
       "immediately": true,
       "inject": [
+        "@deepseek-ai/dsh-api-remotes",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-conversation"

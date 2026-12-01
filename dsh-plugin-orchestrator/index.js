@@ -193,6 +193,27 @@ export function apply(ctx, config) {
     return session?.nativePlanActive === true;
   }
 
+  function reconcileNativePlan(sessionId) {
+    const sid = sessionId || state.getStatusSnapshot('', getRules()).activeSessionId || '';
+    if (!sid) return;
+    const liveAgent = getLiveAgent(sid);
+    if (!liveAgent || liveAgent.session?.header?.origin === 'subagent') return;
+    try {
+      const pm = ctx.get('planMode');
+      if (!pm || typeof pm.get !== 'function') return;
+      const res = pm.get(liveAgent);
+      if (!res || typeof res !== 'object') return;
+      const actual = typeof res.pending === 'boolean'
+        ? res.pending
+        : (typeof res.active === 'boolean' ? res.active : null);
+      if (actual !== null) {
+        state.syncNativePlan(sid, actual);
+      }
+    } catch {
+      // planMode service not installed or session unavailable
+    }
+  }
+
   function warmNow() {
     void router.warmConfiguredModels(getRules(), listLiveAgents());
   }
@@ -335,21 +356,13 @@ export function apply(ctx, config) {
 
   const recordedUsageSteps = new Set();
 
-  function recordStepTelemetry(sessionId, turn, step, usage, provider, model, role, latencyMs) {
+  function recordStepTelemetry(sessionId, turn, step, usage, provider, model, latencyMs) {
     const key = `${sessionId}:${turn ?? '?'}:${step ?? '?'}`;
     if (recordedUsageSteps.has(key)) return;
     recordedUsageSteps.add(key);
     if (recordedUsageSteps.size > 500) {
       const first = recordedUsageSteps.values().next().value;
       recordedUsageSteps.delete(first);
-    }
-    if (usage) {
-      state.recordUsage(sessionId, {
-        role,
-        provider,
-        model,
-        ...usage,
-      });
     }
     if (provider && model) {
       state.health.recordSuccess(`${provider}/${model}`, {
@@ -377,14 +390,14 @@ export function apply(ctx, config) {
         if (active && !prevActive) {
           if (liveAgent && rules.enabled) {
             router.onEnterNativePlan({ agent: liveAgent, reason: 'native-plan:event' });
-          } else if (session) {
+          } else {
             state.enterNativePlan(sessionId, 'native-plan:event');
           }
-        } else if (!active && prevActive) {
+        } else if (!active && (prevActive || session?.phase === 'plan')) {
           if (liveAgent && rules.enabled) {
             router.onExitNativePlan({ agent: liveAgent, reason: 'native-plan:event-off' });
           } else if (session) {
-            state.exitNativePlan(sessionId, { decision: 'stay-planner', reason: 'native-plan:event-off' });
+            state.exitNativePlan(sessionId, { switched: false, reason: 'native-plan:event-off' });
           }
         }
         return;
@@ -428,9 +441,8 @@ export function apply(ctx, config) {
         if (!usage) return;
         const provider = session?.activeTarget?.provider || '';
         const model = session?.activeTarget?.model || '';
-        const role = session?.activeTarget?.role || 'planner';
         const latencyMs = session?.stepStartedAt > 0 ? Math.max(0, Date.now() - session.stepStartedAt) : 0;
-        recordStepTelemetry(sessionId, event.data.turn, event.data.step, usage, provider, model, role, latencyMs);
+        recordStepTelemetry(sessionId, event.data.turn, event.data.step, usage, provider, model, latencyMs);
         return;
       }
 
@@ -440,10 +452,9 @@ export function apply(ctx, config) {
         const msg = event.data?.message;
         const provider = msg?.source?.provider || session?.activeTarget?.provider || '';
         const model = msg?.source?.model || session?.activeTarget?.model || '';
-        const role = session?.activeTarget?.role || 'planner';
         const latencyMs = session?.stepStartedAt > 0 ? Math.max(0, Date.now() - session.stepStartedAt) : 0;
         if (usage || (provider && model)) {
-          recordStepTelemetry(sessionId, event.data.turn, event.data.step, usage, provider, model, role, latencyMs);
+          recordStepTelemetry(sessionId, event.data.turn, event.data.step, usage, provider, model, latencyMs);
         }
       }
     },
@@ -473,11 +484,34 @@ export function apply(ctx, config) {
         getRules,
         getLlm: () => ctx.get('llm'),
         flushNow: () => persistence.flushSync(() => state.serialize()),
+        onBeforeStatus: (sessionId) => reconcileNativePlan(sessionId),
         onSessionLock: (sessionId, locked) => {
+          reconcileNativePlan(sessionId);
           if (locked) {
             const liveAgent = getLiveAgent(sessionId);
             if (liveAgent) router.restoreBaselineOnAgent(liveAgent);
           }
+        },
+        onTogglePlanMode: (sessionId, active) => {
+          const liveAgent = getLiveAgent(sessionId);
+          const pm = ctx.get('planMode');
+          if (!liveAgent || !pm || typeof pm.set !== 'function') {
+            return { ok: false, error: 'DSH planMode service or live agent unavailable' };
+          }
+          const desired = Boolean(active);
+          const outcome = pm.set(liveAgent, desired);
+          const rules = getRules();
+          const sess = state.getSession(sessionId);
+          if (outcome === 'committed' || outcome === 'noop') {
+            if (desired && sess?.nativePlanActive !== true) {
+              if (rules.enabled) router.onEnterNativePlan({ agent: liveAgent, reason: 'native-plan:dock-toggle' });
+              else state.enterNativePlan(sessionId, 'native-plan:dock-toggle');
+            } else if (!desired && sess?.nativePlanActive === true) {
+              if (rules.enabled) router.onExitNativePlan({ agent: liveAgent, reason: 'native-plan:dock-toggle' });
+              else state.exitNativePlan(sessionId, { switched: false, reason: 'native-plan:dock-toggle' });
+            }
+          }
+          return { ok: true, outcome };
         },
       }),
       'orchestrator: http routes',
@@ -486,11 +520,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => () => {
     persistence.dispose(() => state.serialize());
-    const s = state.computeSavingsSummary();
-    ctx.logger.info(
-      `orchestrator: stopped (${s.offloadedCalls}/${s.calls} offloaded calls, `
-      + `${s.offloadedTokens} offloaded tokens, est. ${s.savedPercent}% saved)`,
-    );
+    ctx.logger.info('orchestrator: stopped');
   });
 
   warmNow();
