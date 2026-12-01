@@ -15,6 +15,7 @@ export const SYNTHETIC_FALLBACK_PREFIX = '[orchestrator:fallback]';
 
 const CAPABILITY_CACHE_TTL_MS = 60_000;
 const EXPLORER_PRESET_RE = /research|explore|search|read|inspect|audit|review|summar/i;
+const CJK_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/g;
 
 const EFFORT_RANK = new Map([
   ['off', 0],
@@ -216,9 +217,18 @@ export function buildCandidates(role, rules) {
   return list;
 }
 
-/** Estimate token count and detect image parts across the session transcript. */
-export function inspectSessionContext(agent) {
-  let chars = 0;
+function countTextMetrics(text) {
+  if (typeof text !== 'string' || !text) return { cjk: 0, other: 0 };
+  const cjkMatches = text.match(CJK_RE);
+  const cjk = cjkMatches ? cjkMatches.length : 0;
+  return { cjk, other: text.length - cjk };
+}
+
+/** Estimate token count (CJK-aware + optional host tokenMeter pressure) and detect image parts. */
+export function inspectSessionContext(agent, { getTokenPressure = undefined } = {}) {
+  let cjkChars = 0;
+  let otherChars = 0;
+  let imageCount = 0;
   let hasImage = false;
   const surface = typeof agent?.session?.deriveMessages === 'function'
     ? agent.session.deriveMessages()
@@ -228,26 +238,44 @@ export function inspectSessionContext(agent) {
     for (const msg of surface) {
       if (!msg || typeof msg !== 'object') continue;
       if (typeof msg.content === 'string') {
-        chars += msg.content.length;
+        const m = countTextMetrics(msg.content);
+        cjkChars += m.cjk;
+        otherChars += m.other;
         continue;
       }
       if (!Array.isArray(msg.content)) continue;
       for (const part of msg.content) {
         if (!part || typeof part !== 'object') continue;
         if (part.type === 'text' && typeof part.text === 'string') {
-          chars += part.text.length;
+          const m = countTextMetrics(part.text);
+          cjkChars += m.cjk;
+          otherChars += m.other;
         } else if (part.type === 'tool_use' || part.type === 'tool-call' || part.type === 'tool_result') {
-          chars += JSON.stringify(part).length;
+          const m = countTextMetrics(JSON.stringify(part));
+          cjkChars += m.cjk;
+          otherChars += m.other;
         } else if (part.type === 'image' || part.type === 'image_url' || part.type === 'inline_data') {
           hasImage = true;
-          chars += 1200;
+          imageCount += 1;
         }
       }
     }
   }
 
+  const heuristicTokens = Math.max(500, Math.ceil(cjkChars / 1.5 + otherChars / 3.8) + imageCount * 400);
+  let measured = 0;
+  if (typeof getTokenPressure === 'function') {
+    try {
+      measured = Number(getTokenPressure(agent)) || 0;
+    } catch {
+      measured = 0;
+    }
+  }
+
   return {
-    estimatedTokens: Math.max(500, Math.ceil(chars / 3.2)),
+    estimatedTokens: Number.isFinite(measured) && measured > 0
+      ? Math.max(measured, heuristicTokens)
+      : heuristicTokens,
     hasImage,
   };
 }
@@ -302,7 +330,14 @@ function buildConfig(baseConfig, target) {
 /**
  * Create the DSH 0.2.x pre-step router, adaptive effort controller, and circuit-breaker coordinator.
  */
-export function createRouter({ state, resolveModelInfo, getRules, logger }) {
+export function createRouter({
+  state,
+  resolveModelInfo,
+  getRules,
+  logger,
+  getLiveAgent = undefined,
+  getTokenPressure = undefined,
+}) {
   const capabilityCache = new Map();
   const inFlightLookups = new Map();
   const health = state.health;
@@ -399,6 +434,24 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     }
   }
 
+  /**
+   * Apply a selection without letting a failed `agent.model.select()` (the append
+   * can still throw: detached session, non-JSON payload, upstream guard) skip the
+   * state commit or corrupt the phase. Callers commit phase state only when no
+   * error is reported.
+   */
+  function tryApplySelection(agent, session, target, { reason = 'selection' } = {}) {
+    try {
+      return { applied: applySelectionToAgent(agent, session, target), error: null };
+    } catch (error) {
+      session._applyingModelSelect = false;
+      logger?.warn?.(
+        `orchestrator: session ${session?.sessionId ?? agent?.id ?? '?'} failed to apply model selection (${reason}): ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return { applied: false, error };
+    }
+  }
+
   function recordDecision(session, { role, target, reason, action, now, skipTrace = false }) {
     session.activeTarget = {
       provider: target.provider,
@@ -491,7 +544,8 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
 
   function applyPlannerOutcome(agent, session, baseline, rules, { reason, action = 'planner', overrideEffort = undefined, now, skipTrace = false }) {
     const target = makePlannerTarget(baseline, rules, overrideEffort, now);
-    applySelectionToAgent(agent, session, target);
+    const { error } = tryApplySelection(agent, session, target, { reason });
+    if (error) return null;
     recordDecision(session, { role: 'planner', target, reason, action, now, skipTrace });
     session._tracedSelectionTrigger = action;
     return { role: 'planner', target, reason, action };
@@ -503,10 +557,14 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
   function onEnterNativePlan({ agent, reason = 'native-plan:enter', now = Date.now() }) {
     if (!agent?.id) return null;
     const rules = getRules();
-    const { session, baseline } = ensureSessionAndBaseline(agent, true);
-    state.syncNativePlan(agent.id, true);
-    if (!baseline) return null;
+    const { session, baseline } = ensureSessionAndBaseline(agent);
+    if (!baseline) {
+      state.enterNativePlan(agent.id, reason);
+      return null;
+    }
     if (!rules.enabled || session.locked) {
+      // Still mirror DSH's plan truth; only the selection is bypassed.
+      state.syncNativePlan(agent.id, true);
       return applyPlannerOutcome(agent, session, baseline, rules, {
         reason: session.locked ? 'bypass:session-locked' : 'disabled',
         action: 'bypass',
@@ -514,14 +572,22 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
         skipTrace: !rules.enabled,
       });
     }
-    state.enterNativePlan(agent.id, reason);
     const planEffort = rules.plannerReasoningEffort || 'auto-high';
-    return applyPlannerOutcome(agent, session, baseline, rules, {
+    const outcome = applyPlannerOutcome(agent, session, baseline, rules, {
       reason,
       action: 'native-plan-enter',
       overrideEffort: planEffort,
       now,
     });
+    if (!outcome) {
+      // Selection failed: record the plan truth without claiming new counters.
+      state.syncNativePlan(agent.id, true);
+      return null;
+    }
+    // Commit the phase only after the durable selection landed, so a failed
+    // `model.select()` can no longer leave `phase=plan` with an executor model.
+    state.enterNativePlan(agent.id, reason);
+    return outcome;
   }
 
   /**
@@ -532,7 +598,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
   function onExitNativePlan({ agent, reason = 'native-plan:approved', now = Date.now() }) {
     if (!agent?.id) return null;
     const rules = getRules();
-    const { session, baseline } = ensureSessionAndBaseline(agent, false);
+    const { session, baseline } = ensureSessionAndBaseline(agent);
     if (!baseline) {
       state.syncNativePlan(agent.id, false);
       return null;
@@ -561,7 +627,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
       });
     }
 
-    const ctxInfo = inspectSessionContext(agent);
+    const ctxInfo = inspectSessionContext(agent, { getTokenPressure });
     const picked = selectHealthyCandidate(candidates, 0, { ...ctxInfo, rules, now });
     if (!picked.candidate) {
       state.exitNativePlan(agent.id, { switched: false, reason: picked.rejectReason });
@@ -572,13 +638,29 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
       });
     }
 
+    const probeKey = `${picked.candidate.provider}/${picked.candidate.model}`;
+    if (picked.isProbe) {
+      health.claimProbe(probeKey, now);
+    }
+
     const cbNote = picked.skippedOpenKeys.length > 0
       ? `circuit-breaker:skipped(${picked.skippedOpenKeys.join(',')});`
       : '';
     const fullReason = `${cbNote}${reason}`;
+
+    // Select BEFORE committing the phase: a throw here must not leave
+    // `phase=execute` (Dock: “已切换执行”) while the model is still the Planner.
+    const { error } = tryApplySelection(agent, session, picked.candidate, { reason: fullReason });
+    if (error) {
+      if (picked.isProbe) health.releaseProbe(probeKey);
+      // DSH plan mode is off; mirror that without claiming an executor phase.
+      state.syncNativePlan(agent.id, false);
+      session.lastDecisionReason = 'bypass:apply-failed';
+      return null;
+    }
+
     state.exitNativePlan(agent.id, { switched: true, reason: fullReason });
     session.fallbackIndex = picked.index;
-    applySelectionToAgent(agent, session, picked.candidate);
     recordDecision(session, {
       role: picked.candidate.role,
       target: picked.candidate,
@@ -593,6 +675,63 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
       reason: fullReason,
       action: 'execute-switch',
     };
+  }
+
+  /** Resolve the turn a recorded outcome belongs to, falling back to the last seen turn. */
+  function resolveOutcomeTurn(session, turn) {
+    if (typeof turn === 'number' && Number.isFinite(turn)) return turn;
+    return typeof session?.lastTurn === 'number' && Number.isFinite(session.lastTurn)
+      ? session.lastTurn
+      : undefined;
+  }
+
+  function recordExecuteRunOutcome(session, { reworked, turn = undefined, now = Date.now(), modelKeyOverride = '' }) {
+    if (!session || session.isSubagent) return;
+    const outcomeTurn = resolveOutcomeTurn(session, turn);
+    if (outcomeTurn !== undefined && session.lastExecuteOutcomeTurn === outcomeTurn) return;
+    const key = modelKeyOverride || (
+      session.activeTarget?.role !== 'planner'
+      && session.activeTarget?.provider
+      && session.activeTarget?.model
+        ? `${session.activeTarget.provider}/${session.activeTarget.model}`
+        : ''
+    );
+    if (!key) return;
+    health.recordExecutionOutcome(key, { reworked, now });
+    if (outcomeTurn !== undefined) session.lastExecuteOutcomeTurn = outcomeTurn;
+  }
+
+  /**
+   * Map DSH's `turn/end` reason onto executor-rework telemetry.
+   * `null` means "do not count this turn at all".
+   */
+  function classifyTurnOutcome(reasonKind) {
+    switch (reasonKind) {
+      case undefined:
+      case 'completed':
+      case 'max-tokens':
+        return false;
+      case 'error':
+        return true;
+      case 'aborted':
+      case 'blocked':
+      case 'interrupted':
+      case 'forked':
+        return null;
+      default:
+        // Unknown future kinds: stay conservative rather than counting a clean run.
+        return null;
+    }
+  }
+
+  function onTurnEndSync({ sessionId, reasonKind = undefined, turn = undefined, now = Date.now() }) {
+    if (!sessionId) return;
+    const session = state.getSession(sessionId);
+    if (!session || session.isSubagent) return;
+    if (session.phase !== 'execute' || session.executeSteps <= 0) return;
+    const reworked = classifyTurnOutcome(reasonKind);
+    if (reworked === null) return;
+    recordExecuteRunOutcome(session, { reworked, turn, now });
   }
 
   /**
@@ -616,6 +755,9 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
       });
     }
 
+    if (session.phase === 'execute' && session.executeSteps > 0) {
+      recordExecuteRunOutcome(session, { reworked: false, now });
+    }
     state.onNewUserTurn(agent.id, { nativePlanActive });
 
     if (nativePlanActive) {
@@ -638,13 +780,13 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
   /**
    * Step-end transition handler: executes BEFORE the next step's `preStep()` calls `agent.model.current()`.
    * Strictly deterministic event transitions:
-   *   1. Pending native `/plan` transitions (enter -> strong Planner; Approve exit -> Executor / Cache-Guard low effort)
+   *   1. Pending native `/plan` transitions (enter -> strong Planner; Approve exit -> Executor)
    *   2. Hold strong Planner while inside `/plan`
    *   3. Consecutive tool errors >= threshold -> escalate to strong Planner
    *   4. First tool error -> bump effort +1 tier on the SAME model
    *   5. Execute step checkpoint -> escalate to strong Planner
    */
-  function onStepEndSync({ agent, nextNativePlanActive = undefined, now = Date.now() }) {
+  function onStepEndSync({ agent, turn = undefined, nextNativePlanActive = undefined, now = Date.now() }) {
     if (!agent?.id) return null;
     const rules = getRules();
     const session = state.getSession(agent.id);
@@ -671,16 +813,17 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     // 3. Consecutive error escalation / recovery
     if (session.consecutiveToolErrors >= rules.maxConsecutiveErrors) {
       if (session.phase === 'execute') {
-        const execKey = session.activeTarget ? `${session.activeTarget.provider}/${session.activeTarget.model}` : '';
-        if (execKey) health.recordExecutionOutcome(execKey, { reworked: true, now });
-        state.escalateToPlanner(agent.id, `consecutive-tool-errors:${session.consecutiveToolErrors}`);
-        logger?.warn?.(`orchestrator: session ${agent.id} hit ${session.consecutiveToolErrors} consecutive tool errors; escalating to Planner`);
-        return applyPlannerOutcome(agent, session, baseline, rules, {
+        recordExecuteRunOutcome(session, { reworked: true, turn, now });
+        const outcome = applyPlannerOutcome(agent, session, baseline, rules, {
           reason: `escalate:consecutive-errors(${session.consecutiveToolErrors})`,
           action: 'escalate-planner',
           overrideEffort: rules.plannerReasoningEffort || 'auto-high',
           now,
         });
+        if (!outcome) return null;
+        state.escalateToPlanner(agent.id, `consecutive-tool-errors:${session.consecutiveToolErrors}`);
+        logger?.warn?.(`orchestrator: session ${agent.id} hit ${session.consecutiveToolErrors} consecutive tool errors; escalating to Planner`);
+        return outcome;
       }
       if (rules.adaptiveEffort && session.phase === 'idle') {
         return applyPlannerOutcome(agent, session, baseline, rules, {
@@ -698,9 +841,10 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
       const info = getModelInfoSync(current.provider, current.model, now);
       const higher = stepEffortUp(current.reasoningEffort, info);
       if (higher) {
-        session.effortBumpedOnError = true;
         const bumpedTarget = { provider: current.provider, model: current.model, reasoningEffort: higher };
-        applySelectionToAgent(agent, session, bumpedTarget);
+        const bumped = tryApplySelection(agent, session, bumpedTarget, { reason: 'adaptive-effort-up' });
+        if (bumped.error) return null;
+        session.effortBumpedOnError = true;
         const role = session.activeTarget?.role || (session.phase === 'execute' ? 'executor' : 'planner');
         recordDecision(session, {
           role,
@@ -716,16 +860,17 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
 
     // 5. Execute step checkpoint
     if (session.phase === 'execute' && session.executeSteps >= rules.maxExecuteSteps) {
-      const execKey = session.activeTarget ? `${session.activeTarget.provider}/${session.activeTarget.model}` : '';
-      if (execKey) health.recordExecutionOutcome(execKey, { reworked: false, now });
-      state.escalateToPlanner(agent.id, `max-execute-steps:${session.executeSteps}`);
-      logger?.info?.(`orchestrator: session ${agent.id} reached ${session.executeSteps} execute steps; checkpointing on Planner`);
-      return applyPlannerOutcome(agent, session, baseline, rules, {
+      recordExecuteRunOutcome(session, { reworked: false, turn, now });
+      const outcome = applyPlannerOutcome(agent, session, baseline, rules, {
         reason: `checkpoint:max-execute-steps(${session.executeSteps})`,
         action: 'checkpoint-planner',
         overrideEffort: rules.plannerReasoningEffort || 'auto-high',
         now,
       });
+      if (!outcome) return null;
+      state.escalateToPlanner(agent.id, `max-execute-steps:${session.executeSteps}`);
+      logger?.info?.(`orchestrator: session ${agent.id} reached ${session.executeSteps} execute steps; checkpointing on Planner`);
+      return outcome;
     }
 
     return null;
@@ -769,10 +914,18 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     }
 
     const parent = session.parentSession ? state.getSession(session.parentSession) : null;
+    const parentAgent = session.parentSession && typeof getLiveAgent === 'function'
+      ? getLiveAgent(session.parentSession)
+      : null;
+    const parentInherited = [
+      parent?.activeTarget,
+      parentAgent ? readAgentCurrentSelection(parentAgent) : null,
+      parent?.baselineTarget,
+    ].filter(Boolean);
     const explicitDifferent = Boolean(
       !rules.overrideExplicitSubagentModel
-      && parent?.baselineTarget
-      && !sameTarget(baseline, parent.baselineTarget),
+      && parentInherited.length > 0
+      && !parentInherited.some((t) => sameTarget(baseline, t)),
     );
     if (explicitDifferent) {
       return applyPlannerOutcome(agent, session, baseline, rules, {
@@ -786,7 +939,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     const candidates = buildCandidates(role, rules);
     await Promise.all(candidates.map((c) => warmModelInfo(c.provider, c.model, now)));
 
-    const ctxInfo = inspectSessionContext(agent);
+    const ctxInfo = inspectSessionContext(agent, { getTokenPressure });
     const picked = selectHealthyCandidate(candidates, 0, { ...ctxInfo, rules, now });
     if (!picked.candidate) {
       return applyPlannerOutcome(agent, session, baseline, rules, {
@@ -804,12 +957,21 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
       });
     }
 
+    const probeKey = `${picked.candidate.provider}/${picked.candidate.model}`;
+    if (picked.isProbe) {
+      health.claimProbe(probeKey, now);
+    }
+
     const cbNote = picked.skippedOpenKeys.length > 0
       ? `circuit-breaker:skipped(${picked.skippedOpenKeys.join(',')});`
       : '';
     const reason = `${cbNote}subagent:${picked.candidate.role}`;
+    const { error } = tryApplySelection(agent, session, picked.candidate, { reason });
+    if (error) {
+      if (picked.isProbe) health.releaseProbe(probeKey);
+      return null;
+    }
     session.fallbackIndex = picked.index;
-    applySelectionToAgent(agent, session, picked.candidate);
     recordDecision(session, {
       role: picked.candidate.role,
       target: picked.candidate,
@@ -826,7 +988,8 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     if (!agent?.id) return false;
     const session = state.getSession(agent.id);
     if (!session?.baselineTarget) return false;
-    const applied = applySelectionToAgent(agent, session, session.baselineTarget);
+    const { applied, error } = tryApplySelection(agent, session, session.baselineTarget, { reason: 'restore-baseline' });
+    if (error) return false;
     session.activeTarget = {
       ...session.baselineTarget,
       role: 'planner',
@@ -874,13 +1037,19 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
       const alreadyTraced = Boolean(session._tracedSelectionTrigger);
       session._tracedSelectionTrigger = '';
       if (actualTarget) {
+        const prevTarget = session.activeTarget;
+        const unchanged = Boolean(
+          prevTarget
+          && prevTarget.role === role
+          && sameSelection(prevTarget, actualTarget),
+        );
         recordDecision(session, {
           role,
           target: actualTarget,
           reason: session.lastDecision?.reason || (role === 'planner' ? `phase:${session.phase}` : 'execute:step'),
           action: session.lastDecision?.action || (role === 'planner' ? 'planner' : 'execute-step'),
           now,
-          skipTrace: alreadyTraced,
+          skipTrace: alreadyTraced || unchanged,
         });
       }
       return baseConfig;
@@ -956,7 +1125,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     session.fallbackAttemptsThisTurn = (session.fallbackAttemptsThisTurn || 0) + 1;
 
     const hasPreStepSelect = typeof agent?.model?.select === 'function';
-    const ctxInfo = inspectSessionContext(agent);
+    const ctxInfo = inspectSessionContext(agent, { getTokenPressure });
     const skipKeys = new Set(failedKey ? [failedKey] : []);
     const picked = selectHealthyCandidate(candidates, session.fallbackIndex + 1, {
       ...ctxInfo,
@@ -966,14 +1135,22 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     });
 
     if (picked.candidate) {
-      session.fallbackIndex = picked.index;
+      const probeKey = `${picked.candidate.provider}/${picked.candidate.model}`;
+      if (picked.isProbe) {
+        health.claimProbe(probeKey, now);
+      }
       const targetLabel = `${picked.candidate.provider}/${picked.candidate.model}`;
       logger?.warn?.(
         `orchestrator: ${session.sessionId} request failed (${code || 'error'}); falling back to ${targetLabel}`,
       );
       if (hasPreStepSelect) {
-        applySelectionToAgent(agent, session, picked.candidate);
+        const { error } = tryApplySelection(agent, session, picked.candidate, { reason: `fallback:${code || 'error'}` });
+        if (error) {
+          if (picked.isProbe) health.releaseProbe(probeKey);
+          return undefined;
+        }
       }
+      session.fallbackIndex = picked.index;
       recordDecision(session, {
         role: picked.candidate.role,
         target: picked.candidate,
@@ -991,15 +1168,16 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
 
     // All fallbacks exhausted or circuit-open -> escalate non-subagent back to Planner baseline
     if (!session.isSubagent && session.baselineTarget) {
-      health.recordExecutionOutcome(failedKey, { reworked: true, now });
-      state.escalateToPlanner(session.sessionId, `executor-failed:${code || 'error'}`);
-      logger?.warn?.(`orchestrator: all executor fallbacks exhausted for ${session.sessionId}; escalating to Planner`);
+      recordExecuteRunOutcome(session, { reworked: true, turn, now, modelKeyOverride: failedKey });
       const outcome = applyPlannerOutcome(agent, session, session.baselineTarget, rules, {
         reason: `fallback-escalate:${code || 'error'}`,
         action: 'escalate-planner',
         overrideEffort: rules.plannerReasoningEffort || 'auto-high',
         now,
       });
+      if (!outcome) return undefined;
+      state.escalateToPlanner(session.sessionId, `executor-failed:${code || 'error'}`);
+      logger?.warn?.(`orchestrator: all executor fallbacks exhausted for ${session.sessionId}; escalating to Planner`);
       if (hasPreStepSelect) {
         const targetLabel = `${outcome.target.provider}/${outcome.target.model}`;
         triggerModernFallbackTurn(agent, code, targetLabel);
@@ -1020,6 +1198,7 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
     onExitNativePlan,
     onNewUserTurnSync,
     onStepEndSync,
+    onTurnEndSync,
     routeSubagentCreated,
     restoreBaselineOnAgent,
     decideRequest,

@@ -5,30 +5,78 @@
  *   - Sliding-window + consecutive failure detection -> automatic `open` cooldown
  *   - Single-flight `half-open` probe after cooldown -> `closed` on recovery or re-trip with backoff
  *   - Observed EMA latency & real cache hit ratio (`cachedTokens / inputTokens`)
- *   - Executor rework ratio (`reworkCount / executionRuns`) to guide Cache Guard away from flaky models
+ *   - Executor rework ratio (`reworkCount / executionRuns`) to track Executor reliability in persisted health telemetry
  *
  * Pure ESM with zero external dependencies.
  * @module dsh-plugin-orchestrator/health
  */
 
+/**
+ * LLM failure codes the orchestrator may react to with a model switch.
+ *
+ * `EMPTY_RESPONSE` and `INVALID_TOOL_ARGUMENTS` are DSH's own default retryable
+ * codes (`@deepseek-ai/dsh-llm/retry-policy`): when `dsh-llm-retry` exhausts its
+ * five attempts the loop hands the failure to the plugin, so both belong here.
+ */
 export const RECOVERABLE_ERROR_CODES = new Set([
   'RATE_LIMIT',
+  'QUOTA',
+  'ACCOUNT_QUOTA',
+  'SERVER',
+  'STREAM_CLOSED',
   'TIMEOUT',
   'TRANSPORT',
+  'MALFORMED_RESPONSE',
+  'EMPTY_RESPONSE',
+  'INVALID_TOOL_ARGUMENTS',
   'UNKNOWN_MODEL',
   'MISSING_CREDENTIAL',
+  'INVALID_CREDENTIAL',
+  'AUTH',
   'UNSUPPORTED_REASONING_EFFORT',
-  'OVERLOADED',
-  'SERVER_ERROR',
-  'EMPTY_RESPONSE',
+  'NO_ADAPTER',
+  'MODEL_UNSUPPORTED',
+]);
+
+/**
+ * Permanent configuration failures: retrying the same model on the normal
+ * one-minute cooldown just walks back into the same wall, so they cool down for
+ * half an hour and are rendered as configuration errors in the health panel.
+ */
+export const PERMANENT_CONFIG_CODES = new Set([
+  'AUTH',
+  'INVALID_CREDENTIAL',
+  'MISSING_CREDENTIAL',
+  'UNKNOWN_MODEL',
+  'UNSUPPORTED_REASONING_EFFORT',
+  'NO_ADAPTER',
+  'MODEL_UNSUPPORTED',
+]);
+
+/**
+ * Account-scoped quota failures (`QUOTA` is DSH's "exhausted account quota or
+ * balance"; `ACCOUNT_QUOTA` is the first-party account-token quota). A per-model
+ * cooldown is too narrow: every model behind the same account fails alike.
+ */
+export const ACCOUNT_LEVEL_ERROR_CODES = new Set([
+  'QUOTA',
+  'ACCOUNT_QUOTA',
 ]);
 
 const FAILURE_WINDOW_MS = 300_000;
 const HEALTH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_HEALTH_MODELS = 64;
 const EMA_ALPHA = 0.3;
-const PROBE_LOCK_MS = 5_000;
+/**
+ * Single-flight probe lease. A half-open probe reserves the model for this long
+ * so two sessions cannot probe it concurrently; success/failure clears it, and a
+ * generation that outlives the lease merely allows a second probe (bounded
+ * overlap is the accepted tradeoff for not tracking in-flight requests).
+ */
+const PROBE_LOCK_MS = 60_000;
 const MAX_COOLDOWN_MS = 300_000;
+const PERMANENT_COOLDOWN_MS = 30 * 60_000;
+const ACCOUNT_COOLDOWN_MS = 10 * 60_000;
 const REWORK_MIN_RUNS = 4;
 const REWORK_UNRELIABLE_RATIO = 0.4;
 
@@ -39,7 +87,7 @@ function createEmptyRecord(modelKey, now = Date.now()) {
     recentFailureTimestamps: [],
     openUntil: 0,
     tripCount: 0,
-    halfOpenProbeInFlight: false,
+    probeLeaseUntil: 0,
     totalSuccesses: 0,
     emaLatencyMs: null,
     observedCacheHitRate: null,
@@ -61,8 +109,8 @@ function hydrateRecord(modelKey, raw) {
     : [];
   rec.openUntil = Math.max(0, Number(raw.openUntil) || 0);
   rec.tripCount = Math.max(0, Math.trunc(Number(raw.tripCount) || 0));
-  // Never persist an in-flight probe lock across process restarts
-  rec.halfOpenProbeInFlight = false;
+  // Never persist an in-flight probe lease across process restarts
+  rec.probeLeaseUntil = 0;
   rec.totalSuccesses = Math.max(0, Math.trunc(Number(raw.totalSuccesses) || 0));
   rec.emaLatencyMs = Number.isFinite(Number(raw.emaLatencyMs)) && Number(raw.emaLatencyMs) > 0
     ? Math.round(Number(raw.emaLatencyMs))
@@ -144,17 +192,38 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
         retryAfterMs: rec.openUntil - now,
       };
     }
-    // Cooldown expired: allow exactly one probe in flight
-    if (!rec.halfOpenProbeInFlight) {
-      rec.halfOpenProbeInFlight = true;
-      return { allowed: true, state: 'half-open', isProbe: true };
+    // Cooldown expired: check bounded probe lease without mutating state during candidate scans
+    if (rec.probeLeaseUntil > now) {
+      return {
+        allowed: false,
+        state: 'half-open',
+        isProbe: false,
+        retryAfterMs: rec.probeLeaseUntil - now,
+      };
     }
-    return {
-      allowed: false,
-      state: 'half-open',
-      isProbe: false,
-      retryAfterMs: PROBE_LOCK_MS,
-    };
+    return { allowed: true, state: 'half-open', isProbe: true };
+  }
+
+  function claimProbe(modelKey, now = Date.now()) {
+    const rec = modelKey ? records.get(modelKey) : undefined;
+    if (!rec || rec.openUntil <= 0 || rec.openUntil > now || rec.probeLeaseUntil > now) {
+      return false;
+    }
+    rec.probeLeaseUntil = now + PROBE_LOCK_MS;
+    return true;
+  }
+
+  /**
+   * Return an unused probe lease (e.g. the selection that claimed it never
+   * reached the model). Without this the model stays half-open-but-leased and
+   * cannot be probed again until the lease expires.
+   */
+  function releaseProbe(modelKey) {
+    const rec = modelKey ? records.get(modelKey) : undefined;
+    if (!rec || rec.probeLeaseUntil <= 0) return false;
+    rec.probeLeaseUntil = 0;
+    notify();
+    return true;
   }
 
   function recordSuccess(modelKey, { latencyMs = 0, inputTokens = 0, cachedTokens = 0, now = Date.now() } = {}) {
@@ -162,7 +231,7 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
     const rec = getOrCreateRecord(modelKey, now);
     rec.consecutiveFailures = 0;
     rec.openUntil = 0;
-    rec.halfOpenProbeInFlight = false;
+    rec.probeLeaseUntil = 0;
     rec.tripCount = 0;
     rec.totalSuccesses += 1;
 
@@ -194,7 +263,7 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
     rec.recentFailureTimestamps = pruneWindow(rec.recentFailureTimestamps, now);
     rec.recentFailureTimestamps.push(now);
     rec.consecutiveFailures += 1;
-    rec.halfOpenProbeInFlight = false;
+    rec.probeLeaseUntil = 0;
     rec.lastErrorCode = typeof errorCode === 'string' ? errorCode : '';
     rec.lastErrorAt = now;
     rec.lastUpdatedAt = now;
@@ -206,9 +275,17 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
     let tripped = false;
     let cooldownMs = 0;
     if (shouldTrip) {
-      const baseMs = (errorCode === 'RATE_LIMIT' || errorCode === 'OVERLOADED') ? 90_000 : 60_000;
       const mult = Math.min(4, 2 ** Math.min(2, rec.tripCount));
-      cooldownMs = Math.min(MAX_COOLDOWN_MS, baseMs * mult);
+      if (PERMANENT_CONFIG_CODES.has(errorCode)) {
+        // Configuration errors do not heal by themselves; hide the route for long.
+        cooldownMs = PERMANENT_COOLDOWN_MS;
+      } else if (ACCOUNT_LEVEL_ERROR_CODES.has(errorCode)) {
+        // Account-scoped: every model behind the account fails alike.
+        cooldownMs = ACCOUNT_COOLDOWN_MS;
+      } else {
+        const baseMs = errorCode === 'RATE_LIMIT' ? 90_000 : 60_000;
+        cooldownMs = Math.min(MAX_COOLDOWN_MS, baseMs * mult);
+      }
       rec.openUntil = now + cooldownMs;
       rec.tripCount += 1;
       tripped = true;
@@ -292,7 +369,7 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
       rec.recentFailureTimestamps = [];
       rec.openUntil = 0;
       rec.tripCount = 0;
-      rec.halfOpenProbeInFlight = false;
+      rec.probeLeaseUntil = 0;
       rec.lastErrorCode = '';
     }
     notify();
@@ -333,6 +410,8 @@ export function createHealthTracker({ initialSnapshot = null, onChange = undefin
     recordFailure,
     recordExecutionOutcome,
     canRouteTo,
+    claimProbe,
+    releaseProbe,
     peekState,
     isExecutorReliable,
     getEffectiveCacheReadDiscount,

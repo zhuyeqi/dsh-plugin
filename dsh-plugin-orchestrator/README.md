@@ -11,6 +11,9 @@
 3. **基于历史遥测的熔断器与降级恢复**
    - [health.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/health.js) 持久化记录各模型的失败滑窗、EMA 延迟、真实缓存命中率与返工率。
    - 连续限流/超时自动打开熔断冷却，路由与备选链自动跳过病节点，冷却到期放行单探针探测；遵循 `llm-retry` 优先 → `agent.model.select()` + `cancel({ kind: 'hook' }, { keepInbox: true })` + `followup(...)` 跨 turn 切换。
+   - 失败码分层冷却：`EMPTY_RESPONSE` / `INVALID_TOOL_ARGUMENTS` 与 DSH 默认重试策略对齐；`QUOTA` / `ACCOUNT_QUOTA` 按账号级 10 分钟；`AUTH` / `MISSING_CREDENTIAL` / `UNKNOWN_MODEL` 等永久配置错误 30 分钟并在健康面板标红。
+   - 用户审批拒绝（`ApprovalError`）、调用取消（`AbortError` / `TOOL_ABORTED`）与沙箱策略拒绝不算模型失败，不触发升档/升级。
+   - `turn/end` 的 `reason.kind` 参与返工率：`error` 记返工，`aborted` / `blocked` / `interrupted` / `forked` 不计。
 4. **原生 Subagent 自动选模与能力防撞车**
    - `agent/created` 阶段自动将只读探索类原生 Subagent 路由至 `Explorer`（默认 `off`），读写类路由至 `Executor`，自动校验图片模态、上下文窗口余量与熔断状态。
 
@@ -30,9 +33,23 @@
 
 ---
 
+## append 重入与「晚一步」语义
+
+DSH 的 `Session.append()` 是在持有重入保护（`entry.appending = true`）时**同步**派发 `session/event` 的；监听器里直接调 `agent.model.select()`（内部再 `append('model/selection')`）会抛
+`session append cannot reenter while another append is being published`，并被上层吞成一条 warn。
+
+插件因此在 `plan/mode` 与 `step/end` 分支用 `queueMicrotask` 把切换移出 append 发布窗口：
+
+- 回合**最后一步**与原生 `/plan` 边界：切换在 `turn/end` 或下一次 `preStep` 之前生效（DSH 自己的 `plan/mode` 也是从 `agent/pre-step` 追加的）。
+- 回合**中段**（工具报错升档、连续报错升级、步数检查点）：DSH 的循环在 `await preStep()` 内部同步读取 `model.current()`，微任务只能落在这次读取之后，所以切换从**再下一步**起生效。这是当前 DSH API 下的上限；要恢复「本步生效」需要上游提供一个 append 之外的同步钩子。
+- 相位状态只在 `model.select()` 成功后才提交，select 失败会回落到 `idle` 并写 warn，不再出现「Dock 显示已切换执行、模型仍是 Planner」。
+
 ## 本地测试
 
 ```bash
 cd dsh-plugin-orchestrator
+pnpm install --no-frozen-lockfile   # 安装 @deepseek-ai/dsh-session 以运行真实 SessionStore 集成测试
 node test/run-tests.mjs
 ```
+
+未安装 devDependency 时，真实 SessionStore 用例会打印 `skip` 并继续，其余用例不依赖任何 DSH 包。

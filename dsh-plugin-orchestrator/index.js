@@ -100,9 +100,34 @@ function extractUsageFields(usage) {
   return { promptTokens, cachedTokens, outputTokens, reasoningTokens };
 }
 
-function isToolResultError(data) {
+/**
+ * Tool-result failures that encode a human or policy decision rather than a model
+ * mistake: approval answers (`dsh-tools` writes `{name:'ApprovalError', code:'APPROVAL_*'}`
+ * onto the durable event), caller cancellation (`AbortError` / `TOOL_ABORTED*`) and
+ * sandbox/policy denials. Escalating effort or model cannot fix a "no".
+ */
+const HUMAN_DECISION_RESULT_CODES = new Set([
+  'APPROVAL_REJECTED',
+  'APPROVAL_CANCELLED',
+  'APPROVAL_UNAVAILABLE',
+  'SANDBOX_ESCALATION_REJECTED',
+  'SANDBOX_ESCALATION_CANCELLED',
+  'TOOL_ABORTED',
+  'TOOL_ABORTED_BEFORE_DISPATCH',
+  'FS_SANDBOX_DENIED',
+]);
+
+function isHumanDecisionResult(data) {
+  const error = data?.error;
+  if (!error || typeof error !== 'object') return false;
+  if (error.name === 'ApprovalError' || error.name === 'AbortError') return true;
+  return typeof error.code === 'string' && HUMAN_DECISION_RESULT_CODES.has(error.code);
+}
+
+export function isToolResultError(data) {
   if (!data || typeof data !== 'object') return false;
-  if (data.error) return true;
+  if (isHumanDecisionResult(data)) return false;
+  if (data.error || data.isError || data.message?.isError) return true;
   const block = Array.isArray(data.message?.content) ? data.message.content[0] : null;
   return Boolean(block?.isError);
 }
@@ -153,13 +178,6 @@ export function apply(ctx, config) {
     return llm.resolveModelInfo(provider, model);
   };
 
-  const router = createRouter({
-    state,
-    getRules,
-    logger: ctx.logger,
-    resolveModelInfo,
-  });
-
   function listLiveAgents() {
     try {
       return ctx.get('agents')?.list?.() ?? [];
@@ -175,6 +193,25 @@ export function apply(ctx, config) {
       return undefined;
     }
   }
+
+  function getTokenPressure(agent) {
+    try {
+      const meter = ctx.get('tokenMeter');
+      if (!meter || typeof meter.contextPressure !== 'function' || !agent?.session) return undefined;
+      return meter.contextPressure(agent.session)?.pressureTokens;
+    } catch {
+      return undefined;
+    }
+  }
+
+  const router = createRouter({
+    state,
+    getRules,
+    logger: ctx.logger,
+    resolveModelInfo,
+    getLiveAgent,
+    getTokenPressure,
+  });
 
   function readNativePlanMode(agent) {
     try {
@@ -194,20 +231,25 @@ export function apply(ctx, config) {
   }
 
   function reconcileNativePlan(sessionId) {
-    const sid = sessionId || state.getStatusSnapshot('', getRules()).activeSessionId || '';
+    const sid = sessionId || state.getActiveSessionId() || '';
     if (!sid) return;
     const liveAgent = getLiveAgent(sid);
     if (!liveAgent || liveAgent.session?.header?.origin === 'subagent') return;
+    // `execute` always carries an executor target; a planner target there is the
+    // fingerprint of an old /plan exit that committed the phase before
+    // `model.select()` threw. Repair it instead of trusting a phase the model
+    // never matched.
+    const session = state.getSession(sid);
+    if (session && session.phase === 'execute' && session.activeTarget?.role === 'planner') {
+      state.exitNativePlan(sid, { switched: false, reason: 'repair:planner-target-in-execute' });
+      ctx.logger.warn(`orchestrator: repaired inconsistent session ${sid} (execute phase with planner target)`);
+    }
     try {
       const pm = ctx.get('planMode');
       if (!pm || typeof pm.get !== 'function') return;
       const res = pm.get(liveAgent);
-      if (!res || typeof res !== 'object') return;
-      const actual = typeof res.pending === 'boolean'
-        ? res.pending
-        : (typeof res.active === 'boolean' ? res.active : null);
-      if (actual !== null) {
-        state.syncNativePlan(sid, actual);
+      if (res && typeof res === 'object' && typeof res.active === 'boolean') {
+        state.syncNativePlan(sid, res.active);
       }
     } catch {
       // planMode service not installed or session unavailable
@@ -315,6 +357,8 @@ export function apply(ctx, config) {
               messages: humanMessages,
               nativePlanActive: readNativePlanMode(agent),
             });
+            const updated = state.getSession(agent.id);
+            if (updated) updated._lastClaimedTurn = turnKey;
           }
         }
       }
@@ -373,6 +417,44 @@ export function apply(ctx, config) {
     }
   }
 
+  /**
+   * `Session.append()` publishes `session/event` while the store holds its
+   * reentrancy guard (`entry.appending === true`), so `agent.model.select()` —
+   * which appends `model/selection` — throws "session append cannot reenter"
+   * when called from a listener. Defer the transition to a microtask, i.e. the
+   * moment the append returns.
+   *
+   * The agent loop reads `model.current()` synchronously at the top of the next
+   * `preStep()`, before its first await, so a mid-turn transition lands one step
+   * later than `onStepEndSync` was originally written for. End-of-turn steps and
+   * native `/plan` boundaries (appended from `agent/pre-step`) already behave
+   * that way in DSH; closing the gap needs an upstream hook.
+   */
+  const pendingTransitions = new Map();
+
+  function deferTransition(sessionId, kind, run) {
+    let jobs = pendingTransitions.get(sessionId);
+    if (!jobs) {
+      jobs = new Map();
+      pendingTransitions.set(sessionId, jobs);
+      queueMicrotask(() => {
+        pendingTransitions.delete(sessionId);
+        for (const [jobKind, job] of jobs) {
+          try {
+            job();
+          } catch (error) {
+            ctx.logger.warn(
+              `orchestrator: ${jobKind} transition failed for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+      });
+    }
+    // Same kind again before the checkpoint (e.g. `/plan on` then `/plan off` in
+    // one burst): keep only the latest job, since each re-reads live state.
+    jobs.set(kind, run);
+  }
+
   ctx.on(
     'session/event',
     (sessionObj, event) => {
@@ -381,25 +463,36 @@ export function apply(ctx, config) {
       const rules = getRules();
       const session = state.getSession(sessionId);
 
-      // Sync with DSH native `/plan` (`plan/mode` event)
+      // Sync with DSH native `/plan` (`plan/mode` event). Deferred: the event is
+      // published inside `Session.append()`, where `agent.model.select()` would
+      // re-enter the store and throw.
       if (event.type === 'plan/mode') {
         const active = event.data?.active === true;
-        const liveAgent = getLiveAgent(sessionId);
         if (session?.isSubagent) return;
+        // Snapshot the transition here: a /status reconcile may already have
+        // mirrored `planMode` by the time the microtask runs, and re-reading it
+        // would then swallow the executor switch.
         const prevActive = session?.nativePlanActive === true;
-        if (active && !prevActive) {
-          if (liveAgent && rules.enabled) {
-            router.onEnterNativePlan({ agent: liveAgent, reason: 'native-plan:event' });
-          } else {
-            state.enterNativePlan(sessionId, 'native-plan:event');
+        const wasPlanPhase = session?.phase === 'plan';
+        deferTransition(sessionId, 'plan-mode', () => {
+          const current = state.getSession(sessionId);
+          if (current?.isSubagent) return;
+          const liveAgent = getLiveAgent(sessionId);
+          const currentRules = getRules();
+          if (active && !prevActive) {
+            if (liveAgent && currentRules.enabled) {
+              router.onEnterNativePlan({ agent: liveAgent, reason: 'native-plan:event' });
+            } else {
+              state.enterNativePlan(sessionId, 'native-plan:event');
+            }
+          } else if (!active && (prevActive || wasPlanPhase)) {
+            if (liveAgent && currentRules.enabled) {
+              router.onExitNativePlan({ agent: liveAgent, reason: 'native-plan:event-off' });
+            } else if (current) {
+              state.exitNativePlan(sessionId, { switched: false, reason: 'native-plan:event-off' });
+            }
           }
-        } else if (!active && (prevActive || session?.phase === 'plan')) {
-          if (liveAgent && rules.enabled) {
-            router.onExitNativePlan({ agent: liveAgent, reason: 'native-plan:event-off' });
-          } else if (session) {
-            state.exitNativePlan(sessionId, { switched: false, reason: 'native-plan:event-off' });
-          }
-        }
+        });
         return;
       }
 
@@ -423,14 +516,34 @@ export function apply(ctx, config) {
         return;
       }
 
-      // Run step-end transitions BEFORE the next loop iteration calls `preStep()`
+      // Step-end transitions run right after this append publishes (microtask).
       if (event.type === 'step/end') {
         if (!rules.enabled || !session || session.isSubagent || session.locked) return;
-        const liveAgent = getLiveAgent(sessionId);
-        if (liveAgent) {
+        const turn = typeof event.data?.turn === 'number' ? event.data.turn : undefined;
+        if (turn !== undefined) session.lastTurn = turn;
+        deferTransition(sessionId, 'step-end', () => {
+          const current = state.getSession(sessionId);
+          const currentRules = getRules();
+          if (!current || current.isSubagent || current.locked || !currentRules.enabled) return;
+          const liveAgent = getLiveAgent(sessionId);
+          if (!liveAgent) return;
           router.onStepEndSync({
             agent: liveAgent,
+            turn,
             nextNativePlanActive: readNativePlanMode(liveAgent),
+          });
+        });
+        return;
+      }
+
+      if (event.type === 'turn/end') {
+        const turn = typeof event.data?.turn === 'number' ? event.data.turn : undefined;
+        if (turn !== undefined && session) session.lastTurn = turn;
+        if (rules.enabled) {
+          router.onTurnEndSync({
+            sessionId,
+            reasonKind: event.data?.reason?.kind,
+            turn,
           });
         }
         return;
@@ -483,6 +596,7 @@ export function apply(ctx, config) {
         state,
         getRules,
         getLlm: () => ctx.get('llm'),
+        getLiveAgent,
         flushNow: () => persistence.flushSync(() => state.serialize()),
         onBeforeStatus: (sessionId) => reconcileNativePlan(sessionId),
         onSessionLock: (sessionId, locked) => {

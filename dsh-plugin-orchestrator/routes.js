@@ -77,6 +77,7 @@ export function mountOrchestratorRoutes(webServer, {
   state,
   getRules,
   getLlm,
+  getLiveAgent,
   flushNow,
   onBeforeStatus,
   onSessionLock,
@@ -111,10 +112,14 @@ export function mountOrchestratorRoutes(webServer, {
           res.end();
           return;
         }
-        const sessionId = parseUrl(req).searchParams.get('sessionId') ?? '';
-        onBeforeStatus?.(sessionId);
-        const models = await getCachedModels();
-        sendJson(res, 200, state.getStatusSnapshot(sessionId, getRules(), models));
+        try {
+          const sessionId = parseUrl(req).searchParams.get('sessionId') ?? '';
+          onBeforeStatus?.(sessionId);
+          const models = await getCachedModels();
+          sendJson(res, 200, state.getStatusSnapshot(sessionId, getRules(), models));
+        } catch (error) {
+          sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
+        }
       },
     }),
 
@@ -165,6 +170,13 @@ export function mountOrchestratorRoutes(webServer, {
           const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
           if (!sessionId) {
             sendJson(res, 400, { error: 'sessionId is required' });
+            return;
+          }
+          // Never mint a session record from a stray id (unknown hint, stale tab,
+          // subagent id passed as a session id): lock only what the host knows.
+          const liveAgent = typeof getLiveAgent === 'function' ? getLiveAgent(sessionId) : undefined;
+          if (!liveAgent && !state.getSession(sessionId)) {
+            sendJson(res, 404, { error: `unknown session "${sessionId}"` });
             return;
           }
           const locked = Boolean(body.locked);

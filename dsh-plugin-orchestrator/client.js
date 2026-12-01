@@ -39,6 +39,7 @@ window.__ModuleLoader__.load({
         dockUnlockShort: '解',
         dockLockTitle: '锁定强模型（暂停自动切模）',
         dockUnlockTitle: '恢复模型编排',
+        dockSessionUnknown: '会话未就绪，无法锁定',
         resetHealth: '重置熔断',
         cardCoreTitle: '核心控制开关',
         enabled: '启用智能编排',
@@ -146,6 +147,7 @@ window.__ModuleLoader__.load({
         dockUnlockShort: 'Unlock',
         dockLockTitle: 'Lock primary strong model',
         dockUnlockTitle: 'Resume orchestration',
+        dockSessionUnknown: 'Session not ready',
         resetHealth: 'Reset Breakers',
         cardCoreTitle: 'Core Controls',
         enabled: 'Enable Model Orchestrator',
@@ -294,6 +296,17 @@ window.__ModuleLoader__.load({
       }
       return [...map.values()];
     }
+
+    // Mirrors health.js PERMANENT_CONFIG_CODES: config errors, not transient ones.
+    const PERMANENT_ERROR_CODES = new Set([
+      'AUTH',
+      'INVALID_CREDENTIAL',
+      'MISSING_CREDENTIAL',
+      'UNKNOWN_MODEL',
+      'UNSUPPORTED_REASONING_EFFORT',
+      'NO_ADAPTER',
+      'MODEL_UNSUPPORTED',
+    ]);
 
     function encodeModelPair(provider, model) {
       if (!provider || !model) return '';
@@ -457,6 +470,7 @@ window.__ModuleLoader__.load({
 .orch-badge-exec{background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#059669) 14%,transparent);color:var(--dsw-alias-state-success-primary,#059669)}
 .orch-badge-review{background:color-mix(in srgb,var(--dsw-alias-state-warn-label,#d97706) 16%,transparent);color:var(--dsw-alias-state-warn-label,#d97706)}
 .orch-badge-locked{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 14%,transparent);color:var(--dsw-alias-state-error-primary,#dc2626)}
+.orch-error-code{color:var(--dsw-alias-state-error-primary,#dc2626)}
 .orch-badge-muted{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-secondary,inherit)}
 .orch-plan-btn{box-sizing:border-box;appearance:none;border:0;display:inline-flex;align-items:center;gap:4px;height:21px;padding:0 8px;border-radius:999px;font:inherit;font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:filter 120ms ease}
 .orch-plan-btn:hover:not(:disabled){filter:brightness(0.95)}
@@ -924,8 +938,9 @@ window.__ModuleLoader__.load({
         ]);
       }
 
-      const sess = snap.session;
-      const sessionId = sess?.sessionId || hint || snap.activeSessionId || '';
+      const rawSess = snap.session;
+      const sess = (hint && rawSess?.sessionId && rawSess.sessionId !== hint) ? null : rawSess;
+      const sessionId = hint || sess?.sessionId || snap.activeSessionId || '';
       const locked = Boolean(sess?.locked);
       const rawPhase = sess?.phase || 'idle';
       const isPlanActive = livePlanActive !== null ? livePlanActive : Boolean(sess?.nativePlanActive);
@@ -993,9 +1008,17 @@ window.__ModuleLoader__.load({
               key: 'lock',
               type: 'button',
               className: 'orch-dock-lock',
-              title: locked ? t('dockUnlockTitle') : t('dockLockTitle'),
+              // A null `sess` means the hint does not resolve to a known session;
+              // locking it would mint a record for an id the host never saw.
+              disabled: sess === null,
+              title: sess === null
+                ? t('dockSessionUnknown')
+                : locked ? t('dockUnlockTitle') : t('dockLockTitle'),
               'aria-label': locked ? t('dockUnlockTitle') : t('dockLockTitle'),
-              onClick: () => void statusStore.toggleLock(sessionId, !locked),
+              onClick: () => {
+                if (sess === null) return;
+                void statusStore.toggleLock(sessionId, !locked);
+              },
             }, locked ? t('dockUnlockShort') : t('dockLockShort'))
           : null,
       ]);
@@ -1431,7 +1454,12 @@ window.__ModuleLoader__.load({
                               ]),
                               h('span', { key: 'm', className: 'orch-model' }, m.modelKey),
                             ]),
-                            h('span', { key: 's', className: 'orch-trace-reason' }, m.lastErrorCode ? `${statsText} · ${m.lastErrorCode}` : statsText),
+                            h('span', {
+                              key: 's',
+                              className: m.lastErrorCode && PERMANENT_ERROR_CODES.has(m.lastErrorCode)
+                                ? 'orch-trace-reason orch-error-code'
+                                : 'orch-trace-reason',
+                            }, m.lastErrorCode ? `${statsText} · ${m.lastErrorCode}` : statsText),
                           ]);
                         }),
                   ])

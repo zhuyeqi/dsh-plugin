@@ -75,6 +75,10 @@ function createSessionRecord(sessionId, meta = {}) {
     stepRetryCount: 0,
     lastStepKey: '',
     stepStartedAt: 0,
+    lastTurn: null,
+    // Turn whose executor run outcome was already recorded; persisted so a
+    // restart cannot double-count the same turn.
+    lastExecuteOutcomeTurn: null,
     baselineTarget: null,
     activeTarget: null,
     lastDecisionReason: '',
@@ -98,6 +102,18 @@ function hydrateSessionRecord(raw) {
   s.activeTarget = raw.activeTarget && typeof raw.activeTarget === 'object' ? { ...raw.activeTarget } : null;
   s.lastDecisionReason = typeof raw.lastDecisionReason === 'string' ? raw.lastDecisionReason : '';
   s.lastDecision = raw.lastDecision && typeof raw.lastDecision === 'object' ? raw.lastDecision : null;
+  s.lastExecuteOutcomeTurn = Number.isSafeInteger(raw.lastExecuteOutcomeTurn) && raw.lastExecuteOutcomeTurn >= 0
+    ? raw.lastExecuteOutcomeTurn
+    : null;
+  s.lastTurn = s.lastExecuteOutcomeTurn;
+  // v3 repair: `execute` always carries an executor target. A persisted planner
+  // target there is the fingerprint of a /plan exit that committed the phase
+  // before `agent.model.select()` threw ("session append cannot reenter"), from
+  // before the selection moved out of the append publication.
+  if (s.phase === 'execute' && s.activeTarget?.role === 'planner') {
+    s.phase = 'idle';
+    if (!s.lastDecisionReason) s.lastDecisionReason = 'repair:planner-target-in-execute';
+  }
   s.lastUpdatedAt = Number(raw.lastUpdatedAt) || Date.now();
   return s;
 }
@@ -182,6 +198,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     s.consecutiveToolErrors = 0;
     s.effortBumpedOnError = false;
     s.fallbackIndex = 0;
+    s.lastExecuteOutcomeTurn = null;
     s.lastDecisionReason = reason;
     s.lastUpdatedAt = Date.now();
     notify();
@@ -196,6 +213,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     s.consecutiveToolErrors = 0;
     s.effortBumpedOnError = false;
     s.fallbackIndex = 0;
+    if (switched) s.lastExecuteOutcomeTurn = null;
     s.lastDecisionReason = reason;
     s.lastUpdatedAt = Date.now();
     notify();
@@ -246,6 +264,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     s.consecutiveToolErrors = 0;
     s.effortBumpedOnError = false;
     s.executeSteps = 0;
+    s.lastExecuteOutcomeTurn = null;
     s.phase = s.nativePlanActive ? 'plan' : 'idle';
     s.lastUpdatedAt = Date.now();
     notify();
@@ -315,6 +334,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
         activeTarget: s.activeTarget,
         lastDecisionReason: s.lastDecisionReason,
         lastDecision: s.lastDecision,
+        lastExecuteOutcomeTurn: s.lastExecuteOutcomeTurn,
         lastUpdatedAt: s.lastUpdatedAt,
       });
     }
@@ -349,10 +369,15 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     };
   }
 
+  function getActiveSessionId() {
+    return activeMainSessionId;
+  }
+
   function getStatusSnapshot(requestedSessionId, rules, availableModels = []) {
-    const resolvedId = (requestedSessionId && sessions.has(requestedSessionId))
-      ? requestedSessionId
-      : activeMainSessionId;
+    const hasRequested = typeof requestedSessionId === 'string' && requestedSessionId.length > 0;
+    const sessionRecord = hasRequested
+      ? (sessions.has(requestedSessionId) ? sessions.get(requestedSessionId) : null)
+      : (activeMainSessionId ? sessions.get(activeMainSessionId) : null);
 
     const mainSessions = [];
     for (const s of sessions.values()) {
@@ -363,8 +388,8 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     return {
       enabled: rules.enabled,
       configured: Boolean(rules.executorProvider && rules.executorModel),
-      activeSessionId: resolvedId,
-      session: resolvedId ? formatSessionSummary(sessions.get(resolvedId)) : null,
+      activeSessionId: activeMainSessionId,
+      session: sessionRecord ? formatSessionSummary(sessionRecord) : null,
       sessions: mainSessions.slice(0, 10),
       modelHealth: health.getHealthSummary(),
       traces: traces.slice(0, MAX_TRACES),
@@ -389,6 +414,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     health,
     getOrCreateSession,
     getSession,
+    getActiveSessionId,
     disposeSession,
     enterNativePlan,
     exitNativePlan,
