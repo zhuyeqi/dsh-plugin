@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Model Orchestrator",
-    "description": "Smart Plan->Execute dual-phase model routing and native subagent delegation with prompt-cache cost guarding and automatic escalation to save tokens without sacrificing quality."
+    "description": "Lean DSH control plane with native /plan fusion, cache-preserving step-level adaptive reasoning effort, telemetry circuit breaker, and native subagent routing."
   }
 }

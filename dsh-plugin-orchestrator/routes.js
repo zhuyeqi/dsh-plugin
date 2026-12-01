@@ -1,6 +1,6 @@
 /**
  * Host HTTP routes for live status polling, one-click session locking,
- * stats reset, and dynamic DSH model discovery.
+ * stats/health reset, and dynamic DSH model discovery.
  *
  * @module dsh-plugin-orchestrator/routes
  */
@@ -73,7 +73,7 @@ export async function discoverAvailableModels(llm) {
 /**
  * Mount `/orchestrator/*` routes on `webServer` and return a single disposer.
  */
-export function mountOrchestratorRoutes(webServer, { state, getRules, getLlm, flushNow, getWorkers, onSessionLock }) {
+export function mountOrchestratorRoutes(webServer, { state, getRules, getLlm, flushNow, onSessionLock }) {
   let cachedModels = [];
   let cachedModelsAt = 0;
 
@@ -106,7 +106,6 @@ export function mountOrchestratorRoutes(webServer, { state, getRules, getLlm, fl
         const sessionId = parseUrl(req).searchParams.get('sessionId') ?? '';
         const models = await getCachedModels();
         const snap = state.getStatusSnapshot(sessionId, getRules(), models);
-        snap.liveWorkers = typeof getWorkers === 'function' ? getWorkers() : [];
         sendJson(res, 200, snap);
       },
     }),
@@ -150,6 +149,21 @@ export function mountOrchestratorRoutes(webServer, { state, getRules, getLlm, fl
         state.resetStats();
         flushNow?.();
         sendJson(res, 200, { ok: true });
+      },
+    }),
+
+    webServer.register({
+      kind: 'exact',
+      path: '/orchestrator/reset-health',
+      handler: async (req, res) => {
+        if (req.method !== 'POST') {
+          res.writeHead(405, { allow: 'POST' });
+          res.end();
+          return;
+        }
+        state.health.resetHealth();
+        flushNow?.();
+        sendJson(res, 200, { ok: true, modelHealth: state.health.getHealthSummary() });
       },
     }),
   ];

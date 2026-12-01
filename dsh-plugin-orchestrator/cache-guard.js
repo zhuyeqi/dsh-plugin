@@ -1,14 +1,20 @@
 /**
- * Prompt Cache & model-switching cost evaluator.
+ * Zero-config, self-calibrating Prompt Cache & model-switching cost evaluator.
  *
- * Compares three concrete strategies before moving a main-session execution loop
- * from Planner (P) to Executor (E):
- *   1. `stay-planner`: keep P at its current reasoning effort
- *   2. `stay-planner-low-effort`: keep P (preserving warm KV cache) at lower effort
- *   3. `switch-executor`: pay E's cold-start input + N steps + return/TTL tax
+ * Compares three concrete strategies when leaving native `/plan`:
+ *   1. `stay-planner`: keep Planner at its current reasoning effort
+ *   2. `stay-planner-low-effort`: keep Planner (preserving warm KV cache) at lower effort
+ *   3. `switch-executor`: pay Executor's cold-start input + N steps + return/TTL tax
+ *
+ * Automatically infers provider cache economics and adjusts dynamically based on
+ * observed telemetry in `health` (cache effectiveness & Executor rework rate).
  *
  * @module dsh-plugin-orchestrator/cache-guard
  */
+
+const DEFAULT_CACHE_TTL_MS = 300_000;
+const DEFAULT_MIN_SAVINGS_RATIO = 0.18;
+const MAX_SWITCHES_PER_TURN = 2;
 
 const DEFAULT_DELTA_TOKENS = 1500;
 const DEFAULT_PLANNER_OUTPUT = 1200;
@@ -17,19 +23,30 @@ const LOW_EFFORT_OUTPUT_FACTOR = 0.55;
 const EST_STEP_DURATION_MS = 12_000;
 const SHORT_CONTEXT_THRESHOLD = 4000;
 
+const UNIT_PRICE_PLANNER = 6;
+const UNIT_PRICE_EXECUTOR = 1;
+const UNIT_PRICE_EXPLORER = 0.5;
+
 function modelKey(target) {
   if (!target?.provider || !target?.model) return '';
   return `${target.provider}/${target.model}`;
 }
 
-function isAnthropicFamily(provider = '', model = '') {
-  return /anthropic|claude/i.test(`${provider}/${model}`);
+function inferProviderEconomics(provider = '', model = '') {
+  const id = `${provider}/${model}`;
+  if (/anthropic|claude/i.test(id)) {
+    return { family: 'anthropic', readDisc: 0.1, writeMult: 1.25, outRatio: 5.0 };
+  }
+  if (/openai|\bgpt\b|\bo[134]\b/i.test(id)) {
+    return { family: 'openai', readDisc: 0.25, writeMult: 1.0, outRatio: 4.0 };
+  }
+  return { family: 'default', readDisc: 0.1, writeMult: 1.0, outRatio: 4.0 };
 }
 
-function isWarmEntry(entry, cacheTtlMs, now) {
+function isWarmEntry(entry, now) {
   if (!entry) return false;
   if (entry.observedCacheSupport === false) return false;
-  return (now - entry.lastUsedAt) <= cacheTtlMs;
+  return (now - entry.lastUsedAt) <= DEFAULT_CACHE_TTL_MS;
 }
 
 function computeModelSequenceCost({
@@ -47,13 +64,11 @@ function computeModelSequenceCost({
   let inputCost = 0;
   const effectiveReadDisc = supportsCache ? readDisc : 1.0;
 
-  // Step 1
   const cachedStep1 = Math.min(contextTokens, warmPrefixTokens);
   const uncachedStep1 = Math.max(0, contextTokens - cachedStep1);
   inputCost += cachedStep1 * unitPrice * effectiveReadDisc;
   inputCost += uncachedStep1 * unitPrice * writeMult;
 
-  // Steps 2..N build on step 1's newly written prefix inside this burst
   for (let k = 2; k <= steps; k += 1) {
     const prefixLen = contextTokens + (k - 2) * delta;
     inputCost += prefixLen * unitPrice * effectiveReadDisc;
@@ -70,8 +85,7 @@ function computeModelSequenceCost({
 }
 
 /**
- * Evaluate whether switching to Executor is net-profitable after accounting for
- * cold-start cache misses, return read-back tax, and Planner TTL expiry risk.
+ * Evaluate whether switching to Executor after `/plan` approval is net-profitable.
  */
 export function evaluateSwitchCost({
   contextTokens = 0,
@@ -81,7 +95,8 @@ export function evaluateSwitchCost({
   plannerTarget,
   executorTarget,
   session,
-  rules,
+  rules = {},
+  health = null,
   plannerCapabilities = null,
   now = Date.now(),
 }) {
@@ -108,7 +123,7 @@ export function evaluateSwitchCost({
     };
   }
 
-  if ((session?.switchesThisTurn ?? 0) >= rules.maxSwitchesPerTurn) {
+  if ((session?.switchesThisTurn ?? 0) >= MAX_SWITCHES_PER_TURN) {
     return {
       decision: 'stay-planner',
       reason: 'hysteresis:max-switches-per-turn',
@@ -117,29 +132,34 @@ export function evaluateSwitchCost({
     };
   }
 
-  const pIn = rules.costRatioPlanner;
-  const eIn = tier === 'explorer' ? rules.costRatioExplorer : rules.costRatioExecutor;
-  const readDisc = rules.cacheReadDiscount;
-  // Auto-adapt Anthropic explicit cache-write surcharge (1.25x) and 5:1 output ratio when user kept generic defaults.
-  const pIsAnthropic = isAnthropicFamily(plannerTarget?.provider, plannerTarget?.model);
-  const eIsAnthropic = isAnthropicFamily(executorTarget?.provider, executorTarget?.model);
-  const pWriteMult = (rules.cacheWriteMultiplier === 1.0 && pIsAnthropic) ? 1.25 : rules.cacheWriteMultiplier;
-  const eWriteMult = (rules.cacheWriteMultiplier === 1.0 && eIsAnthropic) ? 1.25 : rules.cacheWriteMultiplier;
-  const pOutRatio = (rules.outputInputRatio === 4.0 && pIsAnthropic) ? 5.0 : rules.outputInputRatio;
-  const eOutRatio = (rules.outputInputRatio === 4.0 && eIsAnthropic) ? 5.0 : rules.outputInputRatio;
+  const pKey = modelKey(plannerTarget);
+  const eKey = modelKey(executorTarget);
+  const sameModel = Boolean(pKey && eKey && pKey === eKey);
 
-  const pEntry = session?.modelCache?.get(modelKey(plannerTarget));
-  const eEntry = session?.modelCache?.get(modelKey(executorTarget));
+  const pEcon = inferProviderEconomics(plannerTarget?.provider, plannerTarget?.model);
+  const eEcon = inferProviderEconomics(executorTarget?.provider, executorTarget?.model);
 
-  const pSupportsCache = pEntry?.observedCacheSupport !== false;
-  const eSupportsCache = eEntry?.observedCacheSupport !== false;
-  const pWarm = isWarmEntry(pEntry, rules.cacheTtlMs, now);
-  const eWarm = isWarmEntry(eEntry, rules.cacheTtlMs, now);
+  const pIn = UNIT_PRICE_PLANNER;
+  const eIn = sameModel
+    ? UNIT_PRICE_PLANNER
+    : (tier === 'explorer' ? UNIT_PRICE_EXPLORER : UNIT_PRICE_EXECUTOR);
+
+  const pEntry = session?.modelCache?.get(pKey);
+  const eEntry = session?.modelCache?.get(eKey);
+
+  const pObservedCache = health?.getEffectiveCacheReadDiscount?.(pKey);
+  const eObservedCache = health?.getEffectiveCacheReadDiscount?.(eKey);
+
+  const pSupportsCache = pEntry?.observedCacheSupport !== false && pObservedCache !== 1.0;
+  const eSupportsCache = eEntry?.observedCacheSupport !== false && eObservedCache !== 1.0;
+  const pWarm = isWarmEntry(pEntry, now);
+  const eWarm = isWarmEntry(eEntry, now);
 
   const pCachedPrefix = pWarm ? Math.min(contextTokens, pEntry.cachedPrefixTokens || 0) : 0;
   const eCachedPrefix = eWarm ? Math.min(contextTokens, eEntry.cachedPrefixTokens || 0) : 0;
 
-  const steps = Math.max(1, Math.min(rules.maxExecuteSteps, Math.round(expectedSteps || 4)));
+  const maxStepsCap = Number.isFinite(Number(rules.maxExecuteSteps)) ? Number(rules.maxExecuteSteps) : 10;
+  const steps = Math.max(1, Math.min(maxStepsCap, Math.round(expectedSteps || 4)));
   const delta = pEntry?.emaDeltaTokens ?? eEntry?.emaDeltaTokens ?? DEFAULT_DELTA_TOKENS;
   const oP = pEntry?.emaOutputTokens ?? DEFAULT_PLANNER_OUTPUT;
   const oPLow = Math.round(oP * LOW_EFFORT_OUTPUT_FACTOR);
@@ -153,17 +173,18 @@ export function evaluateSwitchCost({
     unitPrice: pIn,
     warmPrefixTokens: pCachedPrefix,
     supportsCache: pSupportsCache,
-    readDisc,
-    writeMult: pWriteMult,
-    outRatio: pOutRatio,
+    readDisc: pEcon.readDisc,
+    writeMult: pEcon.writeMult,
+    outRatio: pEcon.outRatio,
   });
 
-  // Same-model reasoning effort downgrade (keep warm KV cache, trim CoT output).
-  // Skip for Anthropic family where thinking-budget shifts can invalidate prefix cache.
+  // Same-model reasoning effort downgrade keeps warm KV cache while cutting CoT output.
+  // Skip for Anthropic family where thinking-budget changes can break prefix cache reuse.
+  const adaptiveEnabled = rules.adaptiveEffort !== false;
   const canDowngradeEffort = Boolean(
-    rules.allowSameModelEffortDowngrade
+    adaptiveEnabled
     && plannerCapabilities?.lowerEffort
-    && !pIsAnthropic,
+    && pEcon.family !== 'anthropic',
   );
   const stayLow = canDowngradeEffort
     ? computeModelSequenceCost({
@@ -174,11 +195,46 @@ export function evaluateSwitchCost({
         unitPrice: pIn,
         warmPrefixTokens: pCachedPrefix,
         supportsCache: pSupportsCache,
-        readDisc,
-        writeMult: pWriteMult,
-        outRatio: pOutRatio,
+        readDisc: pEcon.readDisc,
+        writeMult: pEcon.writeMult,
+        outRatio: pEcon.outRatio,
       })
     : null;
+
+  // Same model configured for Planner & Executor: never waste a cross-model transition;
+  // stay on Planner and apply effort downgrade when available.
+  if (sameModel) {
+    const decision = stayLow ? 'stay-planner-low-effort' : 'stay-planner';
+    return {
+      decision,
+      reason: stayLow ? 'adaptive:same-model-low-effort' : 'bypass:same-as-main-model',
+      downgradedEffort: stayLow ? plannerCapabilities.lowerEffort : undefined,
+      breakdown: {
+        ...baseBreakdown,
+        stayCost: Math.round(stay.totalCost),
+        stayLowEffortCost: stayLow ? Math.round(stayLow.totalCost) : null,
+        pSupportsCache,
+        eSupportsCache,
+      },
+    };
+  }
+
+  // Self-Tuning: avoid offloading to an Executor with high observed rework rate
+  if (health && typeof health.isExecutorReliable === 'function' && eKey && !health.isExecutorReliable(eKey)) {
+    const decision = stayLow ? 'stay-planner-low-effort' : 'stay-planner';
+    return {
+      decision,
+      reason: 'self-tuning:executor-high-rework',
+      downgradedEffort: stayLow ? plannerCapabilities.lowerEffort : undefined,
+      breakdown: {
+        ...baseBreakdown,
+        stayCost: Math.round(stay.totalCost),
+        stayLowEffortCost: stayLow ? Math.round(stayLow.totalCost) : null,
+        pSupportsCache,
+        eSupportsCache,
+      },
+    };
+  }
 
   const exec = computeModelSequenceCost({
     contextTokens,
@@ -188,28 +244,26 @@ export function evaluateSwitchCost({
     unitPrice: eIn,
     warmPrefixTokens: eCachedPrefix,
     supportsCache: eSupportsCache,
-    readDisc,
-    writeMult: eWriteMult,
-    outRatio: eOutRatio,
+    readDisc: eEcon.readDisc,
+    writeMult: eEcon.writeMult,
+    outRatio: eEcon.outRatio,
   });
 
-  // Return tax: incremental tokens written by E must be read cold by P on return,
-  // plus P's TTL expiry penalty if E takes long enough to expire P's warm prefix.
   const returnProb = requireReview ? 1.0 : 0.7;
-  const returnReadTax = returnProb * (steps * delta) * pIn * pWriteMult;
+  const returnReadTax = returnProb * (steps * delta) * pIn * pEcon.writeMult;
   const estExecMs = steps * EST_STEP_DURATION_MS;
   const pElapsedAfterExec = (pEntry ? Math.max(0, now - pEntry.lastUsedAt) : 0) + estExecMs;
-  const ttlExpiryRisk = pWarm && pElapsedAfterExec > rules.cacheTtlMs;
+  const ttlExpiryRisk = pWarm && pElapsedAfterExec > DEFAULT_CACHE_TTL_MS;
   const ttlExpiryTax = ttlExpiryRisk
-    ? returnProb * pCachedPrefix * pIn * Math.max(0, pWriteMult - readDisc)
+    ? returnProb * pCachedPrefix * pIn * Math.max(0, pEcon.writeMult - pEcon.readDisc)
     : 0;
 
   let reviewStepTax = 0;
   if (requireReview) {
     const pReviewPrefixCost = (!ttlExpiryRisk && pWarm)
-      ? pCachedPrefix * pIn * readDisc
-      : pCachedPrefix * pIn * pWriteMult;
-    reviewStepTax = pReviewPrefixCost + oP * pIn * pOutRatio;
+      ? pCachedPrefix * pIn * pEcon.readDisc
+      : pCachedPrefix * pIn * pEcon.writeMult;
+    reviewStepTax = pReviewPrefixCost + oP * pIn * pEcon.outRatio;
   }
 
   const returnTax = returnReadTax + ttlExpiryTax + reviewStepTax;
@@ -237,7 +291,6 @@ export function evaluateSwitchCost({
     eSupportsCache,
   };
 
-  // Very short context has negligible cold-start cost: switch whenever Executor is cheaper.
   if (contextTokens < SHORT_CONTEXT_THRESHOLD && eIn < pIn && !requireReview) {
     return {
       decision: 'switch-executor',
@@ -247,7 +300,7 @@ export function evaluateSwitchCost({
     };
   }
 
-  const thresholdCost = bestStay.cost * (1 - rules.minSwitchSavingsRatio);
+  const thresholdCost = bestStay.cost * (1 - DEFAULT_MIN_SAVINGS_RATIO);
   if (switchCost <= thresholdCost) {
     const reason = !pWarm
       ? 'cache-guard:planner-cold-switch'
