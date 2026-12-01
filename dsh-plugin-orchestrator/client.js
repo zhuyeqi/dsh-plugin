@@ -15,7 +15,7 @@ window.__ModuleLoader__.load({
 
     const NS = 'orchestrator';
     const POLL_MS = 2500;
-    const EFFORT_OPTIONS = ['', 'off', 'auto-low', 'auto-balanced', 'auto-high', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+    const EFFORT_OPTIONS = ['', 'off', 'auto-low', 'auto-balanced', 'auto-high', 'auto-max', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
     const PLANNER_EFFORT_OPTIONS = ['', 'auto-max', 'auto-high', 'auto-balanced', 'auto-low', 'off'];
     const FALLBACK_EFFORT_OPTIONS = ['', 'off', 'auto-low', 'auto-balanced', 'auto-high', 'auto-max', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -54,8 +54,8 @@ window.__ModuleLoader__.load({
         cardCoreTitle: '核心控制开关',
         enabled: '启用智能编排',
         enabledDesc: '接管原生 /plan 切换、步级自适应思考、原生 Subagent 选模与熔断降级。',
-        adaptiveEffort: '步级自适应思考（优先保缓存）',
-        adaptiveEffortDesc: '保缓存同模降档、单次报错原地升一档自愈、连续干净工具自动微降思考省耗。',
+        adaptiveEffort: '确定性思考档位联动（优先保缓存）',
+        adaptiveEffortDesc: '/plan 内用强档；Approve 后保缓存优先同模降档；工具首次报错原地升一档自愈，连续报错切回强模（零启发式猜测）。',
         circuitBreaker: '基于历史遥测的健康熔断器',
         circuitBreakerDesc: '节点连续限流/超时自动冷却跳过，优先路由健康备选，冷却后单探针自动恢复。',
         routeSubagents: '自动优化原生 Subagent 选模',
@@ -128,9 +128,7 @@ window.__ModuleLoader__.load({
         reasonSameModel: '与主模型相同 · 同模降思考',
         reasonPlanEnter: '进入原生 /plan · 强模型规划',
         reasonPlanTurn: '原生 /plan 会话 · 强模型',
-        reasonAdaptiveLow: '步级自适应 · 轻度思考保缓存',
         reasonAdaptiveUp: '首次报错 · 同模升一档思考自愈',
-        reasonAdaptiveStreak: '连续干净调用 · 微降思考档位',
         reasonCacheSwitch: '/plan 批准 · 成本精算切到 Execute',
         reasonCacheCold: '/plan 批准 · 主模缓存已冷切 Execute',
         reasonCacheNoSupport: '/plan 批准 · 无服务端缓存切 Execute',
@@ -179,8 +177,8 @@ window.__ModuleLoader__.load({
         cardCoreTitle: 'Core Controls',
         enabled: 'Enable Model Orchestrator',
         enabledDesc: 'Syncs with native /plan, step-level adaptive effort, native subagent routing, and circuit breaking.',
-        adaptiveEffort: 'Step-level Adaptive Effort (Cache First)',
-        adaptiveEffortDesc: 'Prefer same-model effort adjustments, bump +1 tier on first tool error, and ease effort on clean streaks.',
+        adaptiveEffort: 'Deterministic Event Effort Scaling (Cache First)',
+        adaptiveEffortDesc: 'Uses strong effort in /plan, keeps Planner at lower effort after Approve when cache is warm, bumps +1 tier on first tool error, and escalates on repeated failures (zero heuristics).',
         circuitBreaker: 'Telemetry Circuit Breaker',
         circuitBreakerDesc: 'Automatically cools down repeatedly failing models, routes around them, and recovers via single-probe checks.',
         routeSubagents: 'Auto-route native subagents',
@@ -253,9 +251,7 @@ window.__ModuleLoader__.load({
         reasonSameModel: 'Same as primary model · Effort lowered',
         reasonPlanEnter: 'Native /plan · Strong Planner',
         reasonPlanTurn: 'Native /plan active · Planner',
-        reasonAdaptiveLow: 'Adaptive · Short turn low effort',
         reasonAdaptiveUp: 'Adaptive · +1 tier on tool error',
-        reasonAdaptiveStreak: 'Adaptive · Effort eased on clean streak',
         reasonCacheSwitch: '/plan approved · Switched to Execute',
         reasonCacheCold: '/plan approved · Planner cold -> Execute',
         reasonCacheNoSupport: '/plan approved · No provider cache -> Execute',
@@ -279,7 +275,6 @@ window.__ModuleLoader__.load({
       'bypass:same-as-main-model': 'reasonSameModel',
       'native-plan:enter': 'reasonPlanEnter',
       'native-plan:turn': 'reasonPlanTurn',
-      'adaptive:short-turn-low-effort': 'reasonAdaptiveLow',
       'adaptive:same-model-low-effort': 'reasonSameModel',
       'cache-guard:net-savings-switch': 'reasonCacheSwitch',
       'cache-guard:planner-cold-switch': 'reasonCacheCold',
@@ -310,7 +305,6 @@ window.__ModuleLoader__.load({
       if (!reason) return '';
       if (REASON_KEYS[reason]) return t(REASON_KEYS[reason]);
       if (reason.startsWith('adaptive:effort-up-on-error')) return t('reasonAdaptiveUp');
-      if (reason.startsWith('adaptive:effort-down-streak')) return t('reasonAdaptiveStreak');
       if (reason.startsWith('checkpoint:max-execute-steps')) return t('reasonCheckpoint');
       return reason;
     }

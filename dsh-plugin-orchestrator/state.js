@@ -130,7 +130,6 @@ function createSessionRecord(sessionId, meta = {}) {
     phase: meta.nativePlanActive === true ? 'plan' : 'idle',
     locked: false,
     executeSteps: 0,
-    cleanToolStreak: 0,
     consecutiveToolErrors: 0,
     effortBumpedOnError: false,
     switchesThisTurn: 0,
@@ -158,7 +157,6 @@ function hydrateSessionRecord(raw) {
   s.phase = normalizePhase(raw.phase, nativePlanActive);
   s.locked = raw.locked === true;
   s.executeSteps = posInt(raw.executeSteps, 0, 0, 1000);
-  s.cleanToolStreak = posInt(raw.cleanToolStreak, 0, 0, 1000);
   s.consecutiveToolErrors = posInt(raw.consecutiveToolErrors, 0, 0, 100);
   s.effortBumpedOnError = raw.effortBumpedOnError === true;
   s.switchesThisTurn = posInt(raw.switchesThisTurn, 0, 0, 50);
@@ -310,7 +308,6 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     s.phase = 'plan';
     s.executeSteps = 0;
     s.consecutiveToolErrors = 0;
-    s.cleanToolStreak = 0;
     s.effortBumpedOnError = false;
     s.fallbackIndex = 0;
     s.turnDowngradedEffort = undefined;
@@ -326,7 +323,6 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     s.phase = decision === 'switch-executor' ? 'execute' : 'adaptive-burst';
     s.executeSteps = 0;
     s.consecutiveToolErrors = 0;
-    s.cleanToolStreak = 0;
     s.effortBumpedOnError = false;
     s.fallbackIndex = 0;
     s.turnDowngradedEffort = decision === 'stay-planner-low-effort' ? downgradedEffort : undefined;
@@ -344,7 +340,6 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     const s = getOrCreateSession(sessionId);
     s.phase = 'escalated';
     s.executeSteps = 0;
-    s.cleanToolStreak = 0;
     s.fallbackIndex = 0;
     s.effortBumpedOnError = false;
     s.turnDowngradedEffort = undefined;
@@ -365,7 +360,6 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     s.stepRetryCount = 0;
     s.lastStepKey = '';
     s.consecutiveToolErrors = 0;
-    s.cleanToolStreak = 0;
     s.effortBumpedOnError = false;
     s.turnDowngradedEffort = undefined;
     if (s.nativePlanActive) {
@@ -385,21 +379,18 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
   function recordToolOutcome(sessionId, isError = false) {
     const s = getSession(sessionId);
     if (!s || s.isSubagent) {
-      return { consecutiveToolErrors: 0, cleanToolStreak: 0 };
+      return { consecutiveToolErrors: 0 };
     }
     if (isError) {
       s.consecutiveToolErrors += 1;
-      s.cleanToolStreak = 0;
     } else {
       s.consecutiveToolErrors = 0;
       s.effortBumpedOnError = false;
-      s.cleanToolStreak += 1;
     }
     s.lastUpdatedAt = Date.now();
     notify();
     return {
       consecutiveToolErrors: s.consecutiveToolErrors,
-      cleanToolStreak: s.cleanToolStreak,
     };
   }
 
@@ -574,7 +565,6 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
         phase: s.phase,
         locked: s.locked,
         executeSteps: s.executeSteps,
-        cleanToolStreak: s.cleanToolStreak,
         consecutiveToolErrors: s.consecutiveToolErrors,
         effortBumpedOnError: s.effortBumpedOnError,
         switchesThisTurn: s.switchesThisTurn,
@@ -619,7 +609,6 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
       phase: s.phase,
       locked: s.locked,
       executeSteps: s.executeSteps,
-      cleanToolStreak: s.cleanToolStreak,
       consecutiveToolErrors: s.consecutiveToolErrors,
       effortBumpedOnError: s.effortBumpedOnError,
       baselineTarget: s.baselineTarget,

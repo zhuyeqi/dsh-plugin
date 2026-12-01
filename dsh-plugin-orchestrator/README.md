@@ -5,9 +5,9 @@
 1. **深度融合 DSH 原生 `/plan`**
    - 监听 DSH `planMode` 服务与 `plan/mode` 事件。
    - 进入 `/plan` 时自动确保主模型以强思考档位（默认 `auto-high` 或自定义 `plannerReasoningEffort`）规划；当用户在原生审批卡点击 **Approve** 离开 `/plan` 时，结合缓存经济学决定切换至 **Executor** 或留守主模降思考执行。
-2. **步级自适应思考（Adaptive Effort 优先于跨模切换）**
+2. **确定性事件驱动思考档位（零启发式猜测，100% 可预测）**
    - 同模型调整 `reasoningEffort` 可保留服务端 KV Cache 前缀。
-   - 短确认/机械追问自动降到 `auto-low`；连续干净工具调用自动微降一档思考省耗；遇到工具首次报错原地升一档思考自愈；连续多步报错则升级回主强模型。
+   - **仅绑定确定性事件**，不在对话中主观猜测降智：`/plan` 内固定强档 → 用户 Approve 且缓存守卫认为切模不划算时同模降思考执行（或切至 Execute 低思考档位）→ 工具首次报错原地升一档自愈 → 连续报错或达最大执行步数升级回强模。
 3. **基于历史遥测的熔断器与自校准（Circuit Breaker & Self-Tuning）**
    - [health.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/health.js) 持久化统计各模型的滑窗失败率、EMA 延迟、真实缓存命中率与返工率。
    - 连续限流/超时自动打开熔断冷却，路由与降级链自动跳过病节点；冷却到期放行单探针探测，恢复即闭环；返工率过高的 Executor 会被 Cache Guard 自动识别并减少切模。

@@ -21,8 +21,6 @@ import {
   classifySubagentRole,
   coerceReasoningEffort,
   stepEffortUp,
-  stepEffortDown,
-  isShortSimpleMessage,
 } from '../router.js';
 import { mountOrchestratorRoutes } from '../routes.js';
 
@@ -174,20 +172,10 @@ async function runTests() {
     assert.equal(coerceReasoningEffort('auto-max', nonReasoningInfo), undefined);
     assert.equal(coerceReasoningEffort('off', dsInfo), 'off');
 
-    // Step-level Adaptive Effort transitions
+    // Deterministic effort step-up (error self-healing only; no heuristic step-down)
     assert.equal(stepEffortUp('low', dsInfo), 'high');
     assert.equal(stepEffortUp('high', dsInfo), 'max');
     assert.equal(stepEffortUp('max', dsInfo), undefined);
-    assert.equal(stepEffortDown('max', dsInfo), 'high');
-    assert.equal(stepEffortDown('high', dsInfo), 'low');
-    assert.equal(stepEffortDown('low', dsInfo, { allowOff: false }), undefined);
-    assert.equal(stepEffortDown('low', dsInfo, { allowOff: true }), 'off');
-
-    // Short simple message detector
-    assert.equal(isShortSimpleMessage([{ content: '继续' }]), true);
-    assert.equal(isShortSimpleMessage([{ content: 'run the tests' }]), true);
-    assert.equal(isShortSimpleMessage([{ content: '为什么这里报错了？' }]), false);
-    assert.equal(isShortSimpleMessage([{ content: '帮我重新设计整个架构并重构路由' }]), false);
   });
 
   // 2. health.js Circuit Breaker & Self-Tuning telemetry
@@ -285,19 +273,18 @@ async function runTests() {
     assert.equal(agent.model.current().reasoningEffort, 'low');
     assert.equal(state.getSession('s-plan').phase, 'execute');
 
-    // Non-`/plan` short confirmation message uses `auto-low` when adaptiveEffort is true
-    const agent2 = makeDsh02Agent('s-short', { provider: 'tx', model: 'kimi-k3.1-pro' });
+    // Non-`/plan` short confirmation message preserves Planner baseline (no heuristic downgrade!)
+    const agent2 = makeDsh02Agent('s-short', { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'high' });
     router.onNewUserTurnSync({
       agent: agent2,
-      messages: [{ role: 'user', content: '继续' }],
       nativePlanActive: false,
     });
     assert.equal(agent2.model.current().provider, 'tx');
-    assert.equal(agent2.model.current().reasoningEffort, 'low');
+    assert.equal(agent2.model.current().reasoningEffort, 'high');
   });
 
-  // 4. Step-level Adaptive Effort: 1st error +1 tier, 2nd error escalate, clean streak -1 tier, maxExecuteSteps checkpoint
-  await test('Step-level Adaptive Effort & safety checkpoints (error +1 -> escalate, clean streak -1, max steps)', async () => {
+  // 4. Deterministic effort scaling: 1st error +1 tier, 2nd error escalate, clean streak stays strong, max steps checkpoint
+  await test('Deterministic effort scaling & safety checkpoints (error +1 -> escalate, no streak downgrade, max steps)', async () => {
     const state = createOrchestratorState();
     const rules = makeRules({
       executorProvider: 'zai-coding-cn',
@@ -341,12 +328,13 @@ async function runTests() {
     assert.equal(state.getSession('s-adapt').phase, 'escalated');
     assert.equal(state.health.getRecord('zai-coding-cn/glm-5.4').reworkCount, 1);
 
-    // Clean tool streak (>= 2) on Planner -> steps effort DOWN one tier (high -> medium)
+    // Multiple clean tool outcomes on Planner must NOT silently downgrade effort (zero-heuristic policy)
+    state.recordToolOutcome('s-adapt', false);
     state.recordToolOutcome('s-adapt', false);
     state.recordToolOutcome('s-adapt', false);
     router.onStepEndSync({ agent });
     assert.equal(agent.model.current().model, 'kimi-k3.1-pro');
-    assert.equal(agent.model.current().reasoningEffort, 'medium');
+    assert.equal(agent.model.current().reasoningEffort, 'high');
 
     // maxExecuteSteps checkpoint escalates back to Planner
     state.exitNativePlan('s-adapt', { decision: 'switch-executor', reason: 'test' });

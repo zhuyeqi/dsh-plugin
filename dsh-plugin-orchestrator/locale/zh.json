@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "模型编排器",
-    "description": "深度融合 DSH 原生 /plan，优先使用步级自适应思考档位保护 KV Cache，结合基于历史遥测的熔断降级链与原生 Subagent 自动选模。"
+    "description": "深度融合 DSH 原生 /plan，只绑定确定性事件调整思考档位与切模，结合历史遥测熔断与原生 Subagent 自动选模。"
   }
 }

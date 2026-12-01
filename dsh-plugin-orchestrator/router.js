@@ -29,9 +29,6 @@ const EFFORT_RANK = new Map([
   ['max', 6],
 ]);
 
-const SIMPLE_MESSAGE_RE = /^(继续|继续吧|开始|开始吧|执行|执行吧|好的[，,。!！]?改吧|改吧|可以[，,。!！]?继续|确认|行|好|好的|没问题|谢谢|ok|okay|continue|proceed|go ahead|do it|lgtm|yes|ship it|run\s+(?:the\s+)?tests?|re-?run\s+(?:the\s+)?tests?|npm\s+test|pnpm\s+(?:test|build|lint))[。.!！\s]*$/i;
-const COMPLEX_HINT_RE = /\b(Error|Exception|Traceback|TypeError|ReferenceError|SyntaxError|FAIL|architect|design|refactor|migrate|compare|analyze|plan)\b|(设计|架构|重构|重写|迁移|调研|分析|选型|评审|方案|报错|为什么)/i;
-
 /**
  * Parse `'provider/model'` or `'provider/model@effort'` strings.
  */
@@ -180,50 +177,6 @@ export function stepEffortUp(currentEffort, modelInfo) {
     if ((EFFORT_RANK.get(id) ?? 0) > curRank) return id;
   }
   return undefined;
-}
-
-/**
- * Step reasoning effort DOWN by one supported tier on the same model (for streak savings).
- * By default avoids dropping all the way to `off`/`none` mid-task unless `allowOff` is true.
- */
-export function stepEffortDown(currentEffort, modelInfo, { allowOff = false } = {}) {
-  const ordered = sortedEffortsAscending(modelInfo)
-    .filter((id) => allowOff || (EFFORT_RANK.get(id) ?? 0) > 0);
-  if (ordered.length === 0) return undefined;
-  const effective = currentEffort || modelInfo?.reasoning?.defaultEffort || ordered[ordered.length - 1];
-  const curRank = EFFORT_RANK.get(effective);
-  if (curRank === undefined) return ordered[0];
-  for (let i = ordered.length - 1; i >= 0; i -= 1) {
-    const id = ordered[i];
-    if ((EFFORT_RANK.get(id) ?? 0) < curRank) return id;
-  }
-  return undefined;
-}
-
-/**
- * Lightweight check for unambiguous short confirmations/follow-ups that can run at `auto-low`.
- */
-export function isShortSimpleMessage(messages) {
-  if (!Array.isArray(messages) || messages.length === 0) return false;
-  const chunks = [];
-  for (const msg of messages) {
-    if (!msg || typeof msg !== 'object') continue;
-    if (typeof msg.content === 'string') {
-      chunks.push(msg.content);
-      continue;
-    }
-    if (!Array.isArray(msg.content)) continue;
-    for (const part of msg.content) {
-      if (!part || typeof part !== 'object') continue;
-      if (part.type !== 'text') return false;
-      if (typeof part.text === 'string') chunks.push(part.text);
-    }
-  }
-  const text = chunks.join('\n').trim();
-  if (!text || text.length > 40) return false;
-  if (text.includes('\n') || text.includes('```') || text.includes('?') || text.includes('？')) return false;
-  if (COMPLEX_HINT_RE.test(text)) return false;
-  return SIMPLE_MESSAGE_RE.test(text);
 }
 
 /** Classify whether a native subagent should use `explorer` or `executor`. */
@@ -715,8 +668,10 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
 
   /**
    * Turn entry handler (runs synchronously in `agent/inbox/claimed` or fallback `agent/pre-step`).
+   * Deterministic: `/plan` active uses `auto-high` (or configured Planner effort), normal turns
+   * keep the user's Planner baseline without heuristic downgrades.
    */
-  function onNewUserTurnSync({ agent, messages = [], nativePlanActive = false, now = Date.now() }) {
+  function onNewUserTurnSync({ agent, nativePlanActive = false, now = Date.now() }) {
     if (!agent?.id) return null;
     const rules = getRules();
     const { session, baseline } = ensureSessionAndBaseline(agent, nativePlanActive);
@@ -743,19 +698,6 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
       });
     }
 
-    if (rules.adaptiveEffort && isShortSimpleMessage(messages)) {
-      const info = getModelInfoSync(baseline.provider, baseline.model, now);
-      const lowEffort = coerceReasoningEffort('auto-low', info);
-      if (lowEffort) {
-        return applyPlannerOutcome(agent, session, baseline, rules, {
-          reason: 'adaptive:short-turn-low-effort',
-          action: 'adaptive-effort-down',
-          overrideEffort: lowEffort,
-          now,
-        });
-      }
-    }
-
     return applyPlannerOutcome(agent, session, baseline, rules, {
       reason: 'turn:planner-baseline',
       action: 'planner',
@@ -765,8 +707,12 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
 
   /**
    * Step-end transition handler: executes BEFORE the next step's `preStep()` calls `agent.model.current()`.
-   * Handles pending native `/plan` transitions, 1st-error adaptive effort bump, consecutive-error escalation,
-   * execute step checkpoints, and clean-tool-streak effort downgrades.
+   * Strictly deterministic event transitions:
+   *   1. Pending native `/plan` transitions (enter -> strong Planner; Approve exit -> Executor / Cache-Guard low effort)
+   *   2. Hold strong Planner while inside `/plan`
+   *   3. Consecutive tool errors >= threshold -> escalate to strong Planner
+   *   4. First tool error -> bump effort +1 tier on the SAME model
+   *   5. Execute step checkpoint -> escalate to strong Planner
    */
   function onStepEndSync({ agent, nextNativePlanActive = undefined, now = Date.now() }) {
     if (!agent?.id) return null;
@@ -850,22 +796,6 @@ export function createRouter({ state, resolveModelInfo, getRules, logger }) {
         overrideEffort: rules.plannerReasoningEffort || 'auto-high',
         now,
       });
-    }
-
-    // 6. Clean tool streak on Planner -> gently step effort DOWN one tier to cut reasoning token overhead
-    if (rules.adaptiveEffort && (session.phase === 'idle' || session.phase === 'escalated')
-      && session.cleanToolStreak >= 2 && session.consecutiveToolErrors === 0) {
-      const current = readAgentCurrentSelection(agent) || baseline;
-      const info = getModelInfoSync(current.provider, current.model, now);
-      const lower = stepEffortDown(current.reasoningEffort, info, { allowOff: false });
-      if (lower) {
-        return applyPlannerOutcome(agent, session, baseline, rules, {
-          reason: `adaptive:effort-down-streak(${current.reasoningEffort || 'default'}->${lower})`,
-          action: 'adaptive-effort-down',
-          overrideEffort: lower,
-          now,
-        });
-      }
     }
 
     return null;

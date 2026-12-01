@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Model Orchestrator",
-    "description": "Lean DSH control plane with native /plan fusion, cache-preserving step-level adaptive reasoning effort, telemetry circuit breaker, and native subagent routing."
+    "description": "Lean DSH control plane with native /plan fusion, deterministic event-driven effort scaling, telemetry circuit breaker, and native subagent routing."
   }
 }
