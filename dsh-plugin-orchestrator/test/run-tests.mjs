@@ -1642,7 +1642,11 @@ async function runTests() {
       renderTree(dockSlot.render({ sessionId: 'sess-dock' }));
       await new Promise((r) => setTimeout(r, 10));
       mockReact.useEffect = origUseEffect;
-      mockReact.useState = (init) => [snapRef.current !== undefined ? snapRef.current : init, () => {}];
+      let stateIdx = 0;
+      mockReact.useState = (init) => {
+        const idx = stateIdx++;
+        return [idx === 0 && snapRef.current !== undefined ? snapRef.current : init, () => {}];
+      };
       const tree = renderTree(dockSlot.render({ sessionId: 'sess-dock' }));
       mockReact.useState = origUseState;
       if (capturedListener) capturedListener();
@@ -1683,6 +1687,47 @@ async function runTests() {
     });
     assert.match(offBtn.props.className, /orch-badge-muted/);
     assert.equal(offBtn.children[0], '○ 顾问', 'shows normal off label when advise is turned off');
+
+    const planStandbyBtn = await renderDockWithSession({
+      sessionId: 'sess-dock',
+      adviseEnabled: true,
+      subagentAvailable: true,
+      nativePlanActive: true,
+      phase: 'plan',
+      locked: false,
+    });
+    assert.match(planStandbyBtn.props.className, /orch-badge-muted/, 'uses muted standby style during /plan');
+    assert.doesNotMatch(planStandbyBtn.props.className, /orch-badge-advisor/, 'does not glow amber during /plan');
+    assert.equal(planStandbyBtn.children[0], '● 顾问', 'keeps solid dot so user knows advisor is enabled for execution');
+    assert.equal(planStandbyBtn.props.disabled, false, 'remains clickable during /plan to pre-toggle execution advisor');
+    assert.match(planStandbyBtn.props.title, /计划模式/, 'tooltip explains standby in plan mode');
+
+    const planOffBtn = await renderDockWithSession({
+      sessionId: 'sess-dock',
+      adviseEnabled: false,
+      subagentAvailable: true,
+      nativePlanActive: true,
+      phase: 'plan',
+      locked: false,
+    });
+    assert.match(planOffBtn.props.className, /orch-badge-muted/);
+    assert.equal(planOffBtn.children[0], '○ 顾问');
+    assert.equal(planOffBtn.props.disabled, false);
+    assert.doesNotMatch(planOffBtn.props.title, /计划模式/, 'off button in plan mode keeps regular toggle tooltip');
+
+    const lockedBtn = await renderDockWithSession({
+      sessionId: 'sess-dock',
+      adviseEnabled: true,
+      subagentAvailable: true,
+      nativePlanActive: false,
+      phase: 'execute',
+      locked: true,
+    });
+    assert.match(lockedBtn.props.className, /orch-badge-muted/, 'uses muted style when session is locked');
+    assert.doesNotMatch(lockedBtn.props.className, /orch-badge-advisor/, 'does not glow amber when session is locked');
+    assert.equal(lockedBtn.children[0], '● 顾问');
+    assert.equal(lockedBtn.props.disabled, true);
+    assert.match(lockedBtn.props.title, /已锁模/);
   });
 
   // 16. DSH 0.2.3 PTC root registry adaptation & preset support guard (standard/ptc/cordis supported, minimal blocked)

@@ -29,6 +29,8 @@ window.__ModuleLoader__.load({
         dockAdviseOff: '○ 顾问',
         dockAdviseUnavailable: '○ 顾问(无subagent)',
         dockAdviseTitle: '点击切换当前会话的强模型子代理顾问协作',
+        dockAdvisePlanStandbyTitle: '计划模式已使用强模型，顾问待命中；进入执行期后生效（点击可切换）',
+        dockAdviseLockedTitle: '会话已锁模，顾问暂不生效',
         dockAdviseUnavailableTitle: '顾问开关已开，但当前预设未启用支持显式选模的 subagent 工具、会话白名单未放行强模型，或强模型与执行模型相同，顾问提示词未注入（点击仍可切换开关）',
         dockPlanActive: '● 计划',
         dockPlanIdle: '○ 计划',
@@ -129,6 +131,8 @@ window.__ModuleLoader__.load({
         dockAdviseOff: '○ Advise',
         dockAdviseUnavailable: '○ Advise (no subagent)',
         dockAdviseTitle: 'Click to toggle Strong subagent advisor escalation for this session',
+        dockAdvisePlanStandbyTitle: 'Advisor is on standby during /plan (already using Strong model); activates in execution phase (click to toggle)',
+        dockAdviseLockedTitle: 'Advisor is inactive while the session model is locked',
         dockAdviseUnavailableTitle: 'Advisor is enabled, but this session lacks explicit-model subagent support, does not allow the Strong route, or Strong matches Executor (guidance inactive; click to toggle)',
         dockPlanActive: '● Plan',
         dockPlanIdle: '○ Plan',
@@ -959,6 +963,17 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const adviseActive = adviseOn && !adviseUnavailable && !isPlanActive && !locked;
+      const adviseTitle = sess === null
+        ? t('dockSessionUnknown')
+        : adviseUnavailable
+          ? t('dockAdviseUnavailableTitle')
+          : locked
+            ? t('dockAdviseLockedTitle')
+            : adviseOn && isPlanActive
+              ? t('dockAdvisePlanStandbyTitle')
+              : t('dockAdviseTitle');
+
       return h('div', { className: 'orch-dock' }, [
         h('button', {
           key: 'plan',
@@ -971,10 +986,8 @@ window.__ModuleLoader__.load({
         h('button', {
           key: 'advise',
           type: 'button',
-          className: `orch-mode-btn ${adviseOn && !adviseUnavailable ? 'orch-badge-advisor' : 'orch-badge-muted'}`,
-          title: sess === null
-            ? t('dockSessionUnknown')
-            : adviseUnavailable ? t('dockAdviseUnavailableTitle') : t('dockAdviseTitle'),
+          className: `orch-mode-btn ${adviseActive ? 'orch-badge-advisor' : 'orch-badge-muted'}`,
+          title: adviseTitle,
           disabled: sess === null || locked || togglingAdvise,
           onClick: () => void handleAdviseToggle(),
         }, adviseOn ? (adviseUnavailable ? t('dockAdviseUnavailable') : t('dockAdviseOn')) : t('dockAdviseOff')),
