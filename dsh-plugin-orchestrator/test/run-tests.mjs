@@ -1,11 +1,11 @@
 /**
- * Automated unit + mock-DSH 0.2.x integration tests for dsh-plugin-orchestrator.
+ * Automated unit + mock-DSH 0.2.x + real SessionStore integration tests for dsh-plugin-orchestrator (v0.3.0).
  * Run: node test/run-tests.mjs
  */
 
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,17 +13,17 @@ import vm from 'node:vm';
 
 import { createOrchestratorState, resolveEffectiveRules } from '../state.js';
 import { createStatePersistence } from '../persistence.js';
-import { createHealthTracker, RECOVERABLE_ERROR_CODES } from '../health.js';
 import {
   createRouter,
-  parseModelRef,
-  classifySubagentRole,
   coerceReasoningEffort,
   inspectSessionContext,
-  stepEffortUp,
 } from '../router.js';
+import {
+  createAdviseController,
+  isHumanDecisionResult,
+  isToolResultError,
+} from '../advise.js';
 import { mountOrchestratorRoutes } from '../routes.js';
-import { isToolResultError } from '../index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
@@ -31,23 +31,42 @@ const PLUGIN_ROOT = resolve(__dirname, '..');
 function makeRules(overrides = {}) {
   return resolveEffectiveRules({
     enabled: true,
+    adviseEnabled: true,
+    plannerProvider: '',
+    plannerModel: '',
+    plannerReasoningEffort: '',
     executorProvider: 'fast',
     executorModel: 'flash',
     executorReasoningEffort: 'auto-low',
-    executorFallbacks: ['backup/mini@minimal'],
     explorerProvider: 'tiny',
     explorerModel: 'nano',
     explorerReasoningEffort: 'off',
-    plannerReasoningEffort: '',
-    adaptiveEffort: true,
-    circuitBreaker: true,
     routeSubagents: true,
-    overrideExplicitSubagentModel: false,
-    maxExecuteSteps: 10,
-    maxConsecutiveErrors: 2,
     ...overrides,
   });
 }
+
+/**
+ * Routes a Session records in its durable `subagent/model-selection-policy`. A controller given
+ * this resolver behaves like a Session whose allowlist covers every tier the fixtures configure.
+ * Omitting the resolver models a Session with no policy: explicit selection is limited to the
+ * parent route, which is DSH's `assertAllowedModelSelection` fallback.
+ */
+const TEST_ALLOWED_ROUTES = [
+  { provider: 'tiny', model: 'nano' },
+  { provider: 'fast', model: 'flash' },
+  { provider: 'tx', model: 'kimi-k3.1-pro' },
+  { provider: 'tx', model: 'deepseek-v4.1-flash' },
+  { provider: 'zai-coding-cn', model: 'glm-5.4' },
+  { provider: 'zai', model: 'glm-5.3-flash' },
+  { provider: 'zai', model: 'claude-opus-4-6' },
+  { provider: 'zai', model: 'custom' },
+  { provider: 'anthropic', model: 'claude-opus-4-6' },
+  { provider: 'strong', model: 'opus' },
+  { provider: 'strong', model: 'sonnet' },
+  { provider: 'other', model: 'model' },
+];
+const allowAllRoutes = () => TEST_ALLOWED_ROUTES;
 
 /** Let deferred `session/event` transitions (queueMicrotask) run. */
 const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
@@ -59,6 +78,14 @@ function makeDsh02Agent(id, opts = {}) {
     ...(opts.reasoningEffort ? { reasoningEffort: opts.reasoningEffort } : {}),
   };
   const messages = opts.messages ?? [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }];
+  const toolMap = opts.tools ?? {};
+  // Durable allowlist an Agent host records once at Session creation. Absent means no policy,
+  // which limits explicit child selection to the parent route.
+  const sessionEvents = [];
+  if (Array.isArray(opts.allowedModels)) {
+    sessionEvents.push({ seq: 0, type: 'subagent/model-selection-policy', data: { allowedModels: opts.allowedModels } });
+  }
+  sessionEvents.push({ seq: sessionEvents.length, type: 'agent-preset/selected', data: { agentPreset: opts.agentPreset ?? 'standard' } });
   const model = {
     current: () => ({ ...selection }),
     select(next) {
@@ -77,6 +104,13 @@ function makeDsh02Agent(id, opts = {}) {
       ...(opts.agentPreset ? { agentPreset: opts.agentPreset } : {}),
     },
     model,
+    ctx: {
+      tools: {
+        get(name) {
+          return toolMap[name];
+        },
+      },
+    },
     session: {
       id,
       header: {
@@ -85,14 +119,7 @@ function makeDsh02Agent(id, opts = {}) {
         agentPreset: opts.agentPreset,
       },
       deriveMessages: () => messages,
-    },
-    canceled: [],
-    followups: [],
-    cancel(cause, cancelOpts) {
-      this.canceled.push({ cause, cancelOpts });
-    },
-    followup(msg) {
-      this.followups.push(msg);
+      ownEvents: () => sessionEvents,
     },
   };
 }
@@ -134,30 +161,33 @@ async function runTests() {
     console.log(`ok ${passed} - ${name}`);
   }
 
-  // 1. parseModelRef, coerceReasoningEffort, stepEffortUp, resolveEffectiveRules (15 fields)
-  await test('parseModelRef, coerceReasoningEffort, stepEffortUp & 15-field resolveEffectiveRules', () => {
-    assert.deepEqual(parseModelRef('openrouter/deepseek/deepseek-chat@low'), {
-      provider: 'openrouter',
-      model: 'deepseek/deepseek-chat',
-      reasoningEffort: 'low',
-    });
-    assert.equal(parseModelRef('invalid-ref'), null);
-
+  // 1. 12-field resolveEffectiveRules (migrates legacy defaultMode & ignores deleted fields) + coerceReasoningEffort
+  await test('12-field resolveEffectiveRules & coerceReasoningEffort', () => {
     const rules = resolveEffectiveRules({
-      profile: 'balanced',
-      planWritePolicy: 'strict',
+      // legacy deleted fields should be safely ignored
+      circuitBreaker: true,
+      adaptiveEffort: true,
+      executorFallbacks: ['backup/mini@low'],
+      maxExecuteSteps: 10,
+      maxConsecutiveErrors: 2,
+      maxAdvisePerTurn: 99,
+      overrideExplicitSubagentModel: true,
+      adviseEnabled: true,
       executorProvider: 'zai-coding-cn',
       executorModel: 'glm-5.4',
     });
-    assert.equal(Object.keys(rules).length, 15);
+    assert.equal(Object.keys(rules).length, 12);
     assert.equal(rules.enabled, true);
+    assert.equal(rules.adviseEnabled, true);
     assert.equal(rules.executorReasoningEffort, 'auto-low');
     assert.equal(rules.explorerReasoningEffort, 'off');
-    assert.equal(rules.adaptiveEffort, true);
-    assert.equal(rules.circuitBreaker, true);
     assert.equal(rules.routeSubagents, true);
-    assert.equal(rules.maxExecuteSteps, 10);
-    assert.equal(rules.maxConsecutiveErrors, 2);
+    assert.equal('overrideExplicitSubagentModel' in rules, false);
+
+    // Legacy defaultMode migration when adviseEnabled is unset
+    assert.equal(resolveEffectiveRules({ defaultMode: 'plan-executor' }).adviseEnabled, false);
+    assert.equal(resolveEffectiveRules({ defaultMode: 'advise-executor' }).adviseEnabled, true);
+    assert.equal(resolveEffectiveRules({}).adviseEnabled, true);
 
     const dsInfo = { reasoning: { defaultEffort: 'low', efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }, { id: 'max' }] } };
     const fullInfo = { reasoning: { defaultEffort: 'medium', efforts: [{ id: 'off' }, { id: 'minimal' }, { id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'xhigh' }, { id: 'max' }] } };
@@ -170,109 +200,108 @@ async function runTests() {
     assert.equal(coerceReasoningEffort('auto-high', null), undefined);
     assert.equal(coerceReasoningEffort('auto-max', nonReasoningInfo), undefined);
     assert.equal(coerceReasoningEffort('off', dsInfo), 'off');
-
-    assert.equal(stepEffortUp('low', dsInfo), 'high');
-    assert.equal(stepEffortUp('high', dsInfo), 'max');
-    assert.equal(stepEffortUp('max', dsInfo), undefined);
   });
 
-  // 2. health.js Circuit Breaker & rework telemetry
-  await test('health.js Circuit Breaker (closed -> open -> half-open probe -> recovery) & rework telemetry', () => {
-    const tracker = createHealthTracker();
-    const key = 'fast/flash';
-    let now = 10_000;
+  // 2. Persistence v5 round-trip & v1–v4 -> v5 hydration migration
+  await test('Persistence v5 round-trip & v1–v4 -> v5 migration', () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-persist-'));
+    const filePath = join(tmpDir, 'state.json');
+    try {
+      writeFileSync(filePath, JSON.stringify({
+        schemaVersion: 4,
+        activeMainSessionId: 'legacy-1',
+        modelHealth: { 'fast/flash': { openUntil: 9999999, consecutiveFailures: 3 } },
+        sessions: [
+          {
+            sessionId: 'legacy-1',
+            modeOverride: 'plan-executor',
+            nativePlanActive: false,
+            phase: 'escalated',
+            locked: false,
+            baselineTarget: { provider: 'tx', model: 'kimi-k3.1-pro' },
+            activeTarget: { provider: 'tx', model: 'kimi-k3.1-pro', role: 'planner' },
+          },
+          {
+            sessionId: 'legacy-advise',
+            modeOverride: 'advise-executor',
+            nativePlanActive: false,
+            phase: 'execute',
+            locked: false,
+          },
+          {
+            sessionId: 'dirty-exec',
+            nativePlanActive: false,
+            phase: 'execute',
+            locked: false,
+            baselineTarget: { provider: 'tx', model: 'kimi-k3.1-pro' },
+            activeTarget: { provider: 'tx', model: 'kimi-k3.1-pro', role: 'planner' },
+          },
+          {
+            sessionId: 'stale-plan',
+            nativePlanActive: false,
+            phase: 'plan',
+            locked: false,
+          },
+        ],
+      }));
 
-    assert.ok(RECOVERABLE_ERROR_CODES.has('SERVER'));
-    assert.ok(RECOVERABLE_ERROR_CODES.has('QUOTA'));
-    assert.ok(RECOVERABLE_ERROR_CODES.has('STREAM_CLOSED'));
-    assert.ok(RECOVERABLE_ERROR_CODES.has('MALFORMED_RESPONSE'));
-    assert.ok(!RECOVERABLE_ERROR_CODES.has('SERVER_ERROR'));
+      const persistence = createStatePersistence({ filePath });
+      const loaded = persistence.loadSync();
+      assert.ok(loaded, 'v4 snapshot loads cleanly');
+      const state = createOrchestratorState({ initialSnapshot: loaded });
+      assert.equal(state.getSession('legacy-1').phase, 'idle');
+      assert.equal(state.getSession('legacy-1').adviseOverride, false);
+      assert.equal(state.getSession('legacy-advise').adviseOverride, true);
+      assert.equal(state.getSession('dirty-exec').phase, 'idle');
+      assert.equal(state.getSession('stale-plan').phase, 'idle');
 
-    assert.equal(tracker.recordFailure(key, 'RATE_LIMIT', now).tripped, false);
-    assert.equal(tracker.canRouteTo(key, { enabled: true, now }).allowed, true);
+      // Persist v5 and ensure modelHealth & modeOverride are stripped
+      state.setSessionAdvise('legacy-1', true);
+      persistence.flushSync(() => state.serialize());
+      const written = JSON.parse(readFileSync(filePath, 'utf8'));
+      assert.equal(written.schemaVersion, 5);
+      assert.equal('modelHealth' in written, false);
 
-    now += 1000;
-    const f2 = tracker.recordFailure(key, 'RATE_LIMIT', now);
-    assert.equal(f2.tripped, true);
-    assert.equal(f2.state, 'open');
-    assert.equal(f2.cooldownMs, 90_000);
-    assert.equal(tracker.canRouteTo(key, { enabled: true, now: now + 10_000 }).allowed, false);
-    assert.equal(tracker.canRouteTo(key, { enabled: false, now: now + 10_000 }).allowed, true);
+      const reloaded = createOrchestratorState({ initialSnapshot: persistence.loadSync() });
+      assert.equal(reloaded.getSession('legacy-1').adviseOverride, true);
+      assert.equal(reloaded.isAdviseEnabled('legacy-1', makeRules({ adviseEnabled: false })), true);
 
-    const afterCooldown = now + 90_001;
-    // canRouteTo is pure read-only until claimProbe commits the probe lease
-    const probe1 = tracker.canRouteTo(key, { enabled: true, now: afterCooldown });
-    assert.equal(probe1.allowed, true);
-    assert.equal(probe1.state, 'half-open');
-    assert.equal(probe1.isProbe, true);
-    assert.equal(tracker.canRouteTo(key, { enabled: true, now: afterCooldown + 10 }).allowed, true);
-    assert.equal(tracker.claimProbe(key, afterCooldown + 10), true);
-    assert.equal(tracker.canRouteTo(key, { enabled: true, now: afterCooldown + 100 }).allowed, false);
-    // Probe lease auto-expires after 60_000ms if never settled
-    assert.equal(tracker.canRouteTo(key, { enabled: true, now: afterCooldown + 60_011 }).allowed, true);
+      // `session/flush` fires often: an unchanged snapshot must not rewrite the file, while a
+      // later change still lands.
+      const dedupePath = join(tmpDir, 'dedupe.json');
+      const dedupeState = createOrchestratorState();
+      dedupeState.getOrCreateSession('dedupe-1', { origin: 'user' });
+      const dedupe = createStatePersistence({ filePath: dedupePath });
+      dedupe.flushSync(() => dedupeState.serialize());
+      assert.equal(dedupe.writeCount, 1);
+      dedupe.flushSync(() => dedupeState.serialize());
+      assert.equal(dedupe.writeCount, 1, 'identical snapshot is not rewritten');
+      dedupeState.setSessionLock('dedupe-1', true);
+      dedupe.flushSync(() => dedupeState.serialize());
+      assert.equal(dedupe.writeCount, 2, 'a changed snapshot is persisted');
+      assert.equal(JSON.parse(readFileSync(dedupePath, 'utf8')).sessions[0].locked, true);
 
-    // Probe lease can be handed back when the selection never reached the model
-    assert.equal(tracker.releaseProbe(key), true);
-    assert.equal(tracker.releaseProbe(key), false);
-    assert.equal(tracker.canRouteTo(key, { enabled: true, now: afterCooldown + 20 }).isProbe, true);
-    assert.equal(tracker.claimProbe(key, afterCooldown + 20), true);
-
-    // Account-scoped quota (`QUOTA` = exhausted account balance) trips a 10-minute
-    // cooldown: every model behind the same account fails alike.
-    const f3 = tracker.recordFailure(key, 'QUOTA', afterCooldown + 500);
-    assert.equal(f3.tripped, true);
-    assert.equal(f3.cooldownMs, 600_000);
-
-    const recoveryNow = afterCooldown + 500 + 600_001;
-    assert.equal(tracker.canRouteTo(key, { enabled: true, now: recoveryNow }).isProbe, true);
-    assert.equal(tracker.claimProbe(key, recoveryNow), true);
-    tracker.recordSuccess(key, { latencyMs: 650, inputTokens: 1000, cachedTokens: 4000, now: recoveryNow + 650 });
-    assert.equal(tracker.peekState(key, recoveryNow + 1000), 'closed');
-    assert.equal(tracker.getRecord(key).emaLatencyMs, 650);
-    assert.equal(tracker.getRecord(key).observedCacheHitRate, 0.8);
-
-    for (let i = 0; i < 4; i += 1) {
-      tracker.recordExecutionOutcome(key, { reworked: i < 2, now: recoveryNow + i });
+      // Unserializable snapshot must not match initial `lastWrittenState = null` and silently skip.
+      const warnings = [];
+      const broken = createStatePersistence({
+        filePath: join(tmpDir, 'broken.json'),
+        logger: { warn: (msg) => warnings.push(msg) },
+      });
+      const circular = {};
+      circular.self = circular;
+      broken.flushSync(() => circular);
+      assert.equal(broken.writeCount, 0);
+      assert.equal(warnings.length, 1, 'serialization error is logged instead of silently skipped');
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
-    assert.equal(tracker.isExecutorReliable(key), false);
-
-    const rehydrated = createHealthTracker({ initialSnapshot: tracker.serialize(recoveryNow + 2000) });
-    assert.equal(rehydrated.getRecord(key).observedCacheHitRate, 0.8);
-    assert.equal(rehydrated.isExecutorReliable(key), false);
-
-    // Permanent configuration errors trip immediately on 1st failure (30m cooldown)
-    const dead = 'dead/model';
-    const authTrip = tracker.recordFailure(dead, 'AUTH', recoveryNow);
-    assert.equal(authTrip.tripped, true);
-    assert.equal(authTrip.cooldownMs, 1_800_000);
-    assert.equal(tracker.canRouteTo(dead, { enabled: true, now: recoveryNow + 5000 }).allowed, false);
-
-    // Account-level QUOTA trips immediately on 1st failure and blocks unseen sibling models on the same provider
-    const quotaTrip = tracker.recordFailure('zai/a', 'QUOTA', recoveryNow);
-    assert.equal(quotaTrip.tripped, true);
-    assert.equal(quotaTrip.cooldownMs, 600_000);
-    assert.equal(tracker.canRouteTo('zai/b', { enabled: true, now: recoveryNow + 5000 }).allowed, false);
-    const rehydratedQuota = createHealthTracker({ initialSnapshot: tracker.serialize(recoveryNow + 5000) });
-    assert.equal(rehydratedQuota.canRouteTo('zai/c', { enabled: true, now: recoveryNow + 6000 }).allowed, false);
-    // After 10m cooldown, a single half-open probe on a sibling model is allowed, then leased
-    const quotaProbeNow = recoveryNow + 600_001;
-    assert.equal(tracker.canRouteTo('zai/b', { enabled: true, now: quotaProbeNow }).isProbe, true);
-    assert.equal(tracker.claimProbe('zai/b', quotaProbeNow), true);
-    assert.equal(tracker.canRouteTo('zai/c', { enabled: true, now: quotaProbeNow + 100 }).allowed, false);
-    tracker.recordSuccess('zai/b', { latencyMs: 300, now: quotaProbeNow + 200 });
-    assert.equal(tracker.canRouteTo('zai/c', { enabled: true, now: quotaProbeNow + 300 }).allowed, true);
-
-    // Newly retryable DSH codes are routable through the circuit breaker
-    assert.ok(RECOVERABLE_ERROR_CODES.has('EMPTY_RESPONSE'));
-    assert.ok(RECOVERABLE_ERROR_CODES.has('INVALID_TOOL_ARGUMENTS'));
-    assert.ok(RECOVERABLE_ERROR_CODES.has('ACCOUNT_QUOTA'));
-    assert.ok(RECOVERABLE_ERROR_CODES.has('AUTH'));
   });
 
-  // 3. Native `/plan` deterministic lifecycle (enter -> auto-high, Approve -> configured Executor & effort, same-model effort, non-/plan baseline)
-  await test('Native /plan deterministic lifecycle (enter -> auto-high, Approve -> configured Executor, same-model effort)', async () => {
+  // 3. Unified `/plan` lifecycle: Strong in /plan, Executor outside /plan across follow-ups
+  await test('Unified /plan lifecycle: Strong in /plan, Executor outside /plan across follow-ups', async () => {
     const state = createOrchestratorState();
     const rules = makeRules({
+      adviseEnabled: false,
       executorProvider: 'zai-coding-cn',
       executorModel: 'glm-5.4',
       executorReasoningEffort: 'high',
@@ -286,132 +315,312 @@ async function runTests() {
         reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'max' }] },
       }),
     });
+    const advise = createAdviseController({ state, getRules: () => rules, getSubagentAllowedRoutes: allowAllRoutes });
 
-    const agent = makeDsh02Agent('s-plan', { provider: 'tx', model: 'kimi-k3.1-pro' });
+    const agent = makeDsh02Agent('s-opusplan', { provider: 'tx', model: 'kimi-k3.1-pro' });
     await router.warmConfiguredModels(rules, [agent]);
 
-    // Enter `/plan` -> strong Planner
+    // Session starts outside `/plan`: aligns with Executor while preserving baselineTarget as Strong
+    router.reconcileMainAgent({ agent, nativePlanActive: false, reason: 'created:execute' });
+    assert.deepEqual(state.getSession('s-opusplan').baselineTarget, { provider: 'tx', model: 'kimi-k3.1-pro' });
+    assert.equal(agent.model.current().provider, 'zai-coding-cn');
+    assert.equal(agent.model.current().model, 'glm-5.4');
+    assert.equal(agent.model.current().reasoningEffort, 'high');
+    assert.equal(state.getSession('s-opusplan').phase, 'execute');
+    assert.equal(advise.shouldEnableAdvise(agent), false);
+
+    // Enter `/plan` -> switches to Strong (`auto-high`)
     router.onEnterNativePlan({ agent, reason: 'native-plan:enter' });
     assert.equal(agent.model.current().provider, 'tx');
     assert.equal(agent.model.current().model, 'kimi-k3.1-pro');
     assert.equal(agent.model.current().reasoningEffort, 'high');
-    assert.equal(state.getSession('s-plan').phase, 'plan');
+    assert.equal(state.getSession('s-opusplan').phase, 'plan');
 
-    // Approve exit -> deterministically switches to configured Executor + user's `high` effort
+    // Approve exit -> switches to Executor
     router.onStepEndSync({ agent, nextNativePlanActive: false });
     assert.equal(agent.model.current().provider, 'zai-coding-cn');
     assert.equal(agent.model.current().model, 'glm-5.4');
-    assert.equal(agent.model.current().reasoningEffort, 'high');
-    assert.equal(state.getSession('s-plan').phase, 'execute');
+    assert.equal(state.getSession('s-opusplan').phase, 'execute');
 
-    // Same-model Executor (`tx/kimi-k3.1-pro` with effort `'low'`) also applies deterministically
-    const state2 = createOrchestratorState();
-    const sameRules = makeRules({
-      executorProvider: 'tx',
-      executorModel: 'kimi-k3.1-pro',
-      executorReasoningEffort: 'low',
+    // Follow-up user turn outside `/plan` MUST stay on Executor (never auto-enter `/plan` or jump back to Strong)
+    router.onNewUserTurnSync({ agent, nativePlanActive: false });
+    assert.equal(agent.model.current().provider, 'zai-coding-cn');
+    assert.equal(agent.model.current().model, 'glm-5.4');
+    assert.equal(state.getSession('s-opusplan').phase, 'execute');
+    assert.equal(state.getSession('s-opusplan').nativePlanActive, false);
+    assert.equal(advise.shouldEnableAdvise(agent), false);
+
+    // Explicit `plannerProvider/plannerModel` overrides baselineTarget for Strong phase
+    const explicitRules = makeRules({
+      adviseEnabled: false,
+      plannerProvider: 'anthropic',
+      plannerModel: 'claude-opus-4-6',
+      plannerReasoningEffort: 'auto-max',
+      executorProvider: 'fast',
+      executorModel: 'flash',
     });
+    const state2 = createOrchestratorState();
     const router2 = createRouter({
       state: state2,
-      getRules: () => sameRules,
+      getRules: () => explicitRules,
       resolveModelInfo: async () => ({
         inputModalities: ['text'],
         context: { contextWindow: 128_000 },
-        reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+        reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
       }),
     });
-    const agentSame = makeDsh02Agent('s-same', { provider: 'tx', model: 'kimi-k3.1-pro' });
-    await router2.warmConfiguredModels(sameRules, [agentSame]);
-    router2.onEnterNativePlan({ agent: agentSame });
-    assert.equal(agentSame.model.current().reasoningEffort, 'high');
-    router2.onStepEndSync({ agent: agentSame, nextNativePlanActive: false });
-    assert.equal(agentSame.model.current().model, 'kimi-k3.1-pro');
-    assert.equal(agentSame.model.current().reasoningEffort, 'low');
-
-    // Non-`/plan` short confirmation message preserves Planner baseline
-    const agentNormal = makeDsh02Agent('s-norm', { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'high' });
-    router.onNewUserTurnSync({ agent: agentNormal, nativePlanActive: false });
-    assert.equal(agentNormal.model.current().provider, 'tx');
-    assert.equal(agentNormal.model.current().reasoningEffort, 'high');
+    const weakStartAgent = makeDsh02Agent('s-weak-start', { provider: 'fast', model: 'flash' });
+    await router2.warmConfiguredModels(explicitRules, [weakStartAgent]);
+    router2.onEnterNativePlan({ agent: weakStartAgent });
+    assert.equal(weakStartAgent.model.current().provider, 'anthropic');
+    assert.equal(weakStartAgent.model.current().model, 'claude-opus-4-6');
+    assert.equal(weakStartAgent.model.current().reasoningEffort, 'max');
   });
 
-  // 4. Deterministic error self-healing & safety checkpoints
-  await test('Deterministic error self-healing & checkpoints (1st error +1 tier, 2nd error escalate, no streak downgrade)', async () => {
+  // 4. Prompt-guided 3-tier subagent selection + advisor guidance + DSH allowlist filtering
+  await test('Prompt-guided 3-tier subagent selection, advisor escalation & DSH allowlist filtering', async () => {
     const state = createOrchestratorState();
     const rules = makeRules({
-      executorProvider: 'zai-coding-cn',
-      executorModel: 'glm-5.4',
+      adviseEnabled: true,
+      routeSubagents: true,
+      executorProvider: 'fast',
+      executorModel: 'flash',
       executorReasoningEffort: 'low',
-      maxExecuteSteps: 3,
-      maxConsecutiveErrors: 2,
+      explorerProvider: 'tiny',
+      explorerModel: 'nano',
+      explorerReasoningEffort: 'off',
     });
     const router = createRouter({
       state,
       getRules: () => rules,
-      resolveModelInfo: async () => ({
-        inputModalities: ['text'],
-        context: { contextWindow: 128_000 },
-        reasoning: { defaultEffort: 'low', efforts: [{ id: 'off' }, { id: 'low' }, { id: 'medium' }, { id: 'high' }] },
-      }),
+      resolveModelInfo: async (_p, m) => {
+        if (m === 'nano') return { inputModalities: ['text'], context: { contextWindow: 32_000 }, reasoning: { efforts: [{ id: 'off' }, { id: 'low' }] } };
+        return {
+          inputModalities: ['text'],
+          context: { contextWindow: 128_000 },
+          reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+        };
+      },
+    });
+    const advise = createAdviseController({
+      state,
+      getRules: () => rules,
+      getSubagentAllowedRoutes: allowAllRoutes,
+      resolveConcreteEffort: router.resolveConcreteEffort,
     });
 
-    const agent = makeDsh02Agent('s-err', { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'low' });
-    await router.warmConfiguredModels(rules, [agent]);
-    router.onNewUserTurnSync({ agent, nativePlanActive: false });
-    router.onEnterNativePlan({ agent });
-    router.onStepEndSync({ agent, nextNativePlanActive: false });
-    assert.equal(agent.model.current().model, 'glm-5.4');
-    assert.equal(agent.model.current().reasoningEffort, 'low');
+    // No `subagent` tool visible -> renders empty string (no custom advise tool or stale prompt)
+    const noSubAgent = makeDsh02Agent('s-no-sub', { provider: 'tx', model: 'kimi-k3.1-pro' });
+    await router.warmConfiguredModels(rules, [noSubAgent]);
+    router.reconcileMainAgent({ agent: noSubAgent, nativePlanActive: false, reason: 'created:execute' });
+    assert.equal(advise.shouldEnableAdvise(noSubAgent), true);
+    assert.equal(advise.renderSection(noSubAgent), '');
 
-    // 1st tool error -> bump Executor effort UP one tier (low -> medium) on SAME model
-    state.recordToolOutcome('s-err', true);
-    router.onStepEndSync({ agent });
-    assert.equal(agent.model.current().model, 'glm-5.4');
-    assert.equal(agent.model.current().reasoningEffort, 'medium');
+    // With explicit-model `subagent` -> renders both 3-tier routing table (with concrete efforts) and advisor escalation
+    const withExplicit = makeDsh02Agent('s-explicit', {
+      provider: 'tx',
+      model: 'kimi-k3.1-pro',
+      tools: {
+        subagent: {
+          parameters: {
+            properties: {
+              provider: { type: 'string' },
+              model: { type: 'string' },
+              reasoning_effort: { type: 'string' },
+            },
+          },
+        },
+      },
+    });
+    router.reconcileMainAgent({ agent: withExplicit, nativePlanActive: false, reason: 'created:execute' });
+    const execPrompt = advise.renderSection(withExplicit);
+    assert.match(execPrompt, /\[Orchestrator · Subagent Model Selection\]/);
+    assert.match(execPrompt, /provider: "tiny"`, `model: "nano"`, `reasoning_effort: "off"/);
+    assert.match(execPrompt, /provider: "tx"`, `model: "kimi-k3\.1-pro"`, `reasoning_effort: "high"/);
+    assert.match(execPrompt, /omit `provider`\/`model` to inherit your current model \(fast\/flash\)/);
+    assert.match(execPrompt, /\[Orchestrator · Senior Advisor Escalation\]/);
 
-    // 2nd consecutive tool error -> escalate back to Planner (`high`) & record rework
-    state.recordToolOutcome('s-err', true);
-    router.onStepEndSync({ agent });
-    assert.equal(agent.model.current().provider, 'tx');
-    assert.equal(agent.model.current().model, 'kimi-k3.1-pro');
-    assert.equal(agent.model.current().reasoningEffort, 'high');
-    assert.equal(state.getSession('s-err').phase, 'escalated');
-    assert.equal(state.health.getRecord('zai-coding-cn/glm-5.4').reworkCount, 1);
+    // Entering `/plan` hides Senior Advisor Escalation (Strong must not see Executor prompt),
+    // while keeping Subagent Model Selection so Strong can still delegate cheap Explorer searches!
+    router.onEnterNativePlan({ agent: withExplicit });
+    assert.equal(advise.shouldEnableAdvise(withExplicit), false);
+    const planPrompt = advise.renderSection(withExplicit);
+    assert.doesNotMatch(planPrompt, /Senior Advisor Escalation/);
+    assert.match(planPrompt, /\[Orchestrator · Subagent Model Selection\]/);
+    assert.match(planPrompt, /provider: "tiny"`, `model: "nano"`, `reasoning_effort: "off"/);
 
-    // Multiple clean tool calls on Planner NEVER silently downgrade effort
-    state.recordToolOutcome('s-err', false);
-    state.recordToolOutcome('s-err', false);
-    state.recordToolOutcome('s-err', false);
-    router.onStepEndSync({ agent });
-    assert.equal(agent.model.current().reasoningEffort, 'high');
+    // Exiting `/plan` restores advisor escalation; session-level toggle off hides advisor escalation only
+    router.onExitNativePlan({ agent: withExplicit });
+    assert.equal(advise.shouldEnableAdvise(withExplicit), true);
+    state.setSessionAdvise('s-explicit', false);
+    assert.equal(advise.shouldEnableAdvise(withExplicit), false);
+    const adviseOffPrompt = advise.renderSection(withExplicit);
+    assert.doesNotMatch(adviseOffPrompt, /Senior Advisor Escalation/);
+    assert.match(adviseOffPrompt, /Subagent Model Selection/);
 
-    // maxExecuteSteps checkpoint escalates back to Planner
-    state.exitNativePlan('s-err', { switched: true, reason: 'test' });
-    state.getSession('s-err').activeTarget = { provider: 'zai-coding-cn', model: 'glm-5.4', role: 'executor' };
-    state.getSession('s-err').executeSteps = 3;
-    router.onStepEndSync({ agent });
-    assert.equal(state.getSession('s-err').phase, 'escalated');
-    assert.equal(agent.model.current().provider, 'tx');
-    assert.equal(agent.model.current().reasoningEffort, 'high');
+    // DSH subagentModelSelection allowlist filtering:
+    // 1. When allowlist is disabled (returns undefined), cross-model routing & advise guidance are suppressed
+    state.setSessionAdvise('s-explicit', true);
+    const blockedAdvise = createAdviseController({
+      state,
+      getRules: () => rules,
+      getSubagentAllowedRoutes: () => undefined,
+      resolveConcreteEffort: router.resolveConcreteEffort,
+    });
+    assert.equal(blockedAdvise.renderSection(withExplicit), '');
 
-    // Clean execute run ending at turn/end records reworked: false (unbiased reworkRate)
-    state.exitNativePlan('s-err', { switched: true, reason: 'clean-run' });
-    state.getSession('s-err').activeTarget = { provider: 'zai-coding-cn', model: 'glm-5.4', role: 'executor' };
-    state.getSession('s-err').executeSteps = 2;
-    router.onTurnEndSync({ sessionId: 's-err', turn: 9, reasonKind: 'completed' });
-    router.onTurnEndSync({ sessionId: 's-err', turn: 9, reasonKind: 'completed' }); // idempotent per turn
-    assert.equal(state.health.getRecord('zai-coding-cn/glm-5.4').executionRuns, 3);
-    assert.equal(state.health.getRecord('zai-coding-cn/glm-5.4').reworkCount, 1);
+    // 2. When allowlist permits only Explorer, Explorer appears in routing table while Strong is hidden
+    const partialAdvise = createAdviseController({
+      state,
+      getRules: () => rules,
+      getSubagentAllowedRoutes: () => [{ provider: 'tiny', model: 'nano' }],
+      resolveConcreteEffort: router.resolveConcreteEffort,
+    });
+    const partialPrompt = partialAdvise.renderSection(withExplicit);
+    assert.match(partialPrompt, /provider: "tiny"`, `model: "nano"/);
+    assert.doesNotMatch(partialPrompt, /kimi-k3\.1-pro/);
+    assert.doesNotMatch(partialPrompt, /Senior Advisor Escalation/);
+
+    // Negative: when Strong and Executor resolve to the exact same model + effort, hide advisor guidance
+    const sameModelRules = makeRules({
+      adviseEnabled: true,
+      routeSubagents: false,
+      plannerProvider: 'fast',
+      plannerModel: 'flash',
+      plannerReasoningEffort: 'low',
+      executorProvider: 'fast',
+      executorModel: 'flash',
+      executorReasoningEffort: 'low',
+    });
+    const sameState = createOrchestratorState();
+    const sameRouter = createRouter({ state: sameState, getRules: () => sameModelRules });
+    const sameAdvise = createAdviseController({
+      state: sameState,
+      getRules: () => sameModelRules,
+      getSubagentAllowedRoutes: allowAllRoutes,
+    });
+    const sameAgent = makeDsh02Agent('s-same', {
+      provider: 'fast',
+      model: 'flash',
+      tools: { subagent: { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } } },
+    });
+    sameRouter.reconcileMainAgent({ agent: sameAgent, nativePlanActive: false });
+    assert.equal(sameAdvise.shouldEnableAdvise(sameAgent), false);
+    assert.equal(sameAdvise.renderSection(sameAgent), '');
   });
 
-  // 5. Native Subagent auto-routing + Capability Guard + Circuit Breaker skipping
-  await test('Native Subagent auto-routing: Explorer/Executor, skips open circuit & incompatible capabilities', async () => {
+  // 5. Consecutive tool error gentle reminder (`tools/post-execute`) -> subagent only + negative regressions
+  await test('Consecutive tool error <system-reminder> nudge -> subagent only & negatives', async () => {
+    const state = createOrchestratorState();
+    const rules = makeRules({
+      adviseEnabled: true,
+      executorProvider: 'fast',
+      executorModel: 'flash',
+    });
+    const router = createRouter({ state, getRules: () => rules });
+    const advise = createAdviseController({ state, getRules: () => rules, getSubagentAllowedRoutes: allowAllRoutes });
+    const agent = makeDsh02Agent('s-nudge', {
+      provider: 'tx',
+      model: 'kimi-k3.1-pro',
+      tools: {
+        subagent: {
+          parameters: {
+            properties: {
+              provider: { type: 'string' },
+              model: { type: 'string' },
+            },
+          },
+        },
+      },
+    });
+    router.reconcileMainAgent({ agent, nativePlanActive: false });
+
+    const passNext = () => Promise.resolve({ kind: 'accept' });
+
+    // Human decisions (ApprovalError / AbortError / FS_SANDBOX_DENIED) must NEVER count as model errors
+    assert.equal(isHumanDecisionResult({ error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' } }), true);
+    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' } }), false);
+    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'AbortError', code: 'TOOL_ABORTED' } }), false);
+    assert.equal(isToolResultError({ message: { isError: true }, error: { code: 'FS_SANDBOX_DENIED' } }), false);
+    for (const code of ['ASK_CANCELLED', 'ASK_TIMED_OUT', 'MOD_DENIED', 'APP_ACCESS_DENIED']) {
+      assert.equal(isHumanDecisionResult({ error: { info: { name: 'UserQuestionError', code } } }), true, code);
+    }
+    assert.equal(isHumanDecisionResult({ error: { info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } } }), false);
+
+    const approvalErr = await advise.onPostExecute(
+      { name: 'bash', agent },
+      { isError: true, error: { message: 'denied', info: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' } } },
+      passNext,
+    );
+    assert.equal(approvalErr.additionalContexts, undefined);
+    const approvalErr2 = await advise.onPostExecute(
+      { name: 'bash', agent },
+      { isError: true, error: { message: 'sandbox', info: { name: 'FsError', code: 'FS_SANDBOX_DENIED' } } },
+      passNext,
+    );
+    assert.equal(approvalErr2.additionalContexts, undefined);
+    assert.equal(state.getSession('s-nudge').consecutiveToolErrors, 0);
+
+    // 1st real tool error -> no nudge yet
+    const err1 = await advise.onPostExecute(
+      { name: 'bash', agent },
+      { isError: true, error: { message: 'exit 1' } },
+      passNext,
+    );
+    assert.equal(err1.additionalContexts, undefined);
+    assert.equal(state.getSession('s-nudge').consecutiveToolErrors, 1);
+
+    // 2nd consecutive real tool error -> injects single `<system-reminder>` guiding to `subagent`
+    const err2 = await advise.onPostExecute(
+      { name: 'edit_file', agent },
+      { isError: true, error: { message: 'target not found' } },
+      passNext,
+    );
+    assert.equal(err2.additionalContexts.length, 1);
+    assert.equal(err2.additionalContexts[0].source.kind, 'orchestrator');
+    assert.equal(err2.additionalContexts[0].source.form, 'notice');
+    assert.match(err2.additionalContexts[0].content[0].text, /<system-reminder>.*`subagent`.*kimi-k3\.1-pro/s);
+
+    // 3rd consecutive error in the same streak does NOT spam another reminder
+    const err3 = await advise.onPostExecute(
+      { name: 'edit_file', agent },
+      { isError: true, error: { message: 'still failing' } },
+      passNext,
+    );
+    assert.equal(err3.additionalContexts, undefined);
+
+    // Successful `subagent` call resets error streak
+    await advise.onPostExecute({ name: 'subagent', agent }, { isError: false, value: 'ok' }, passNext);
+    assert.equal(state.getSession('s-nudge').consecutiveToolErrors, 0);
+
+    // Negative: no `subagent` tool visible -> never injects nudge
+    const noSubAgent = makeDsh02Agent('s-nudge-nosub', { provider: 'tx', model: 'kimi-k3.1-pro' });
+    router.reconcileMainAgent({ agent: noSubAgent, nativePlanActive: false });
+    await advise.onPostExecute({ name: 'bash', agent: noSubAgent }, { isError: true, error: { message: 'e1' } }, passNext);
+    const noSubErr2 = await advise.onPostExecute({ name: 'bash', agent: noSubAgent }, { isError: true, error: { message: 'e2' } }, passNext);
+    assert.equal(noSubErr2.additionalContexts, undefined);
+
+    // Negative: disabling advise on session NEVER injects reminders
+    state.setSessionAdvise('s-nudge', false);
+    await advise.onPostExecute({ name: 'bash', agent }, { isError: true, error: { message: 'e1' } }, passNext);
+    const disabledErr2 = await advise.onPostExecute({ name: 'bash', agent }, { isError: true, error: { message: 'e2' } }, passNext);
+    assert.equal(disabledErr2.additionalContexts, undefined);
+
+    // Negative: subagents NEVER get nudged
+    const subAgent = makeDsh02Agent('sub-nudge', { origin: 'subagent', parentSession: 's-nudge', agentPreset: 'coder' });
+    state.getOrCreateSession('sub-nudge', { origin: 'subagent', parentSession: 's-nudge' });
+    await advise.onPostExecute({ name: 'bash', agent: subAgent }, { isError: true, error: { message: 'e1' } }, passNext);
+    const subErr2 = await advise.onPostExecute({ name: 'bash', agent: subAgent }, { isError: true, error: { message: 'e2' } }, passNext);
+    assert.equal(subErr2.additionalContexts, undefined);
+  });
+
+  // 6. Model-selected Native Subagent observation (no preset-regex overrides)
+  await test('Model-selected Native Subagent observation: Explorer, Executor, Strong, explicit & inherited', async () => {
     const state = createOrchestratorState();
     const rules = makeRules({
       executorProvider: 'fast',
       executorModel: 'flash',
       executorReasoningEffort: 'low',
-      executorFallbacks: ['backup/vision@low'],
       explorerProvider: 'tiny',
       explorerModel: 'nano',
       explorerReasoningEffort: 'off',
@@ -422,381 +631,179 @@ async function runTests() {
       getRules: () => rules,
       resolveModelInfo: async (_p, m) => {
         if (m === 'nano') return { inputModalities: ['text'], context: { contextWindow: 32_000 }, reasoning: { efforts: [{ id: 'off' }, { id: 'low' }] } };
-        if (m === 'flash') return { inputModalities: ['text'], context: { contextWindow: 64_000 }, reasoning: { efforts: [{ id: 'low' }] } };
-        return { inputModalities: ['text', 'image'], context: { contextWindow: 200_000 }, reasoning: { efforts: [{ id: 'low' }] } };
+        if (m === 'flash') return { inputModalities: ['text'], context: { contextWindow: 64_000 }, reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } };
+        return { inputModalities: ['text', 'image'], context: { contextWindow: 200_000 }, reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } };
       },
     });
 
-    state.getOrCreateSession('parent-1').baselineTarget = { provider: 'tx', model: 'kimi-k3.1-pro' };
+    // Parent session is currently running in `execute` on weak `fast/flash`, with baseline Strong `tx/kimi-k3.1-pro`
+    const parentSess = state.getOrCreateSession('parent-1');
+    parentSess.baselineTarget = { provider: 'tx', model: 'kimi-k3.1-pro' };
+    parentSess.phase = 'execute';
+    parentSess.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
 
+    // Model picked Explorer (`tiny/nano@off`) -> observed as `explorer`, kept untouched
     const expAgent = makeDsh02Agent('sub-exp', {
       origin: 'subagent',
       parentSession: 'parent-1',
-      agentPreset: 'researcher',
-      provider: 'tx',
-      model: 'kimi-k3.1-pro',
+      agentPreset: 'standard',
+      provider: 'tiny',
+      model: 'nano',
+      reasoningEffort: 'off',
     });
-    assert.equal(classifySubagentRole(expAgent), 'explorer');
     const expRes = await router.routeSubagentCreated({ agent: expAgent });
     assert.equal(expRes.role, 'explorer');
-    assert.equal(expAgent.model.current().model, 'nano');
-    assert.equal(expAgent.model.current().reasoningEffort, 'off');
+    assert.equal(expRes.reason, 'subagent:explorer');
+    assert.deepEqual(expAgent.model.current(), { provider: 'tiny', model: 'nano', reasoningEffort: 'off' });
 
-    state.health.recordFailure('tiny/nano', 'RATE_LIMIT');
-    state.health.recordFailure('tiny/nano', 'RATE_LIMIT');
-    const expAgent2 = makeDsh02Agent('sub-exp-2', {
+    // Model omitted provider/model (inherited parent's `fast/flash`) -> observed as inherited, never overridden even if preset says `oracle`
+    const inheritedAgent = makeDsh02Agent('sub-inherit', {
       origin: 'subagent',
       parentSession: 'parent-1',
-      agentPreset: 'explore',
-      provider: 'tx',
-      model: 'kimi-k3.1-pro',
-    });
-    const expRes2 = await router.routeSubagentCreated({ agent: expAgent2 });
-    assert.equal(expAgent2.model.current().model, 'flash');
-    assert.match(expRes2.reason, /circuit-breaker:skipped\(tiny\/nano\)/);
-
-    const imgAgent = makeDsh02Agent('sub-img', {
-      origin: 'subagent',
-      parentSession: 'parent-1',
-      agentPreset: 'coder',
-      provider: 'tx',
-      model: 'kimi-k3.1-pro',
-      messages: [{ role: 'user', content: [{ type: 'image_url', url: 'x.png' }] }],
-    });
-    await router.routeSubagentCreated({ agent: imgAgent });
-    assert.equal(imgAgent.model.current().provider, 'backup');
-    assert.equal(imgAgent.model.current().model, 'vision');
-
-    // P0: Subagent spawned while parent is in `execute` inherits Executor, still routes to Explorer (NOT bypassed)
-    const parentSess = state.getSession('parent-1');
-    parentSess.phase = 'execute';
-    parentSess.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
-    // Make tiny/nano healthy again & probe lease test
-    state.health.resetHealth();
-    state.health.recordFailure('tiny/nano', 'SERVER', 1000);
-    state.health.recordFailure('tiny/nano', 'SERVER', 2000);
-    const probeAfterCooldown = 2000 + 60_001;
-    // Skipped by image guard does NOT leak probe lease on tiny/nano
-    const imgExpAgent = makeDsh02Agent('sub-img-exp', {
-      origin: 'subagent',
-      parentSession: 'parent-1',
-      agentPreset: 'researcher',
-      provider: 'fast',
-      model: 'flash',
-      messages: [{ role: 'user', content: [{ type: 'image_url', url: 'y.png' }] }],
-    });
-    await router.routeSubagentCreated({ agent: imgExpAgent, now: probeAfterCooldown });
-    assert.equal(imgExpAgent.model.current().model, 'vision');
-    assert.equal(state.health.canRouteTo('tiny/nano', { enabled: true, now: probeAfterCooldown + 1 }).allowed, true, 'skipped half-open candidate must not leak probe lease');
-
-    // Subagent inheriting parent's active Executor routes to half-open Explorer and claims probe
-    const execPhaseExp = makeDsh02Agent('sub-exec-phase', {
-      origin: 'subagent',
-      parentSession: 'parent-1',
-      agentPreset: 'explore',
+      agentPreset: 'oracle',
       provider: 'fast',
       model: 'flash',
     });
-    const execPhaseRes = await router.routeSubagentCreated({ agent: execPhaseExp, now: probeAfterCooldown + 10 });
-    assert.equal(execPhaseRes.role, 'explorer');
-    assert.equal(execPhaseExp.model.current().model, 'nano');
-    assert.equal(state.health.canRouteTo('tiny/nano', { enabled: true, now: probeAfterCooldown + 20 }).allowed, false, 'committed probe holds lease');
+    const inheritRes = await router.routeSubagentCreated({ agent: inheritedAgent });
+    assert.equal(inheritRes.role, 'executor');
+    assert.equal(inheritRes.reason, 'subagent:inherit-parent');
+    assert.equal(inheritedAgent.model.current().model, 'flash');
 
-    // Explicit third model on child is still preserved
+    // Model picked Strong (`tx/kimi-k3.1-pro@high`) -> observed as `advisor`, kept verbatim
+    const advSub = makeDsh02Agent('sub-adv', {
+      origin: 'subagent',
+      parentSession: 'parent-1',
+      agentPreset: 'standard',
+      provider: 'tx',
+      model: 'kimi-k3.1-pro',
+      reasoningEffort: 'high',
+    });
+    const advRes = await router.routeSubagentCreated({ agent: advSub });
+    assert.equal(advRes.role, 'advisor');
+    assert.equal(advRes.reason, 'subagent:advisor');
+    assert.deepEqual(advSub.model.current(), { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'high' });
+
+    // Always preserves caller's explicit third model
     const explicitChild = makeDsh02Agent('sub-explicit', {
       origin: 'subagent',
       parentSession: 'parent-1',
-      agentPreset: 'explore',
+      agentPreset: 'standard',
       provider: 'other',
       model: 'custom',
     });
-    const explicitRes = await router.routeSubagentCreated({ agent: explicitChild, now: probeAfterCooldown + 30 });
+    const explicitRes = await router.routeSubagentCreated({ agent: explicitChild });
     assert.equal(explicitRes.reason, 'subagent:preserve-explicit-model');
     assert.equal(explicitChild.model.current().model, 'custom');
 
-    // P1: CJK token estimation & tokenMeter pressure guard
+    // CJK token estimation & tokenMeter pressure guard
     const cjkAgent = makeDsh02Agent('cjk-ctx', {
       provider: 'fast',
       model: 'flash',
       messages: [{ role: 'user', content: '中文'.repeat(15_000) }],
     });
     const cjkHeuristic = inspectSessionContext(cjkAgent);
-    assert.ok(cjkHeuristic.estimatedTokens >= 20_000, `expected >= 20000 tokens for 30k CJK chars, got ${cjkHeuristic.estimatedTokens}`);
-    const metered = inspectSessionContext(cjkAgent, { getTokenPressure: () => 50_000 });
-    assert.equal(metered.estimatedTokens, 50_000);
+    assert.ok(cjkHeuristic.estimatedTokens >= 20_000);
+    assert.equal(inspectSessionContext(cjkAgent, { getTokenPressure: () => 50_000 }).estimatedTokens, 50_000);
   });
 
-  // 6. DSH 0.2.x executorFallbacks: llm-retry first, then cancel(keepInbox)+followup & breaker telemetry
-  await test('DSH 0.2.x executorFallbacks: llm-retry first, then cancel(keepInbox)+followup', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-fb-'));
-    const prevEnv = process.env.DSH_ORCHESTRATOR_STATE_FILE;
-    process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpDir, 'state.json');
-    try {
-      const { apply } = await import('../index.js');
-      const listeners = new Map();
-      const liveAgents = new Map();
-      const disposers = [];
-
-      const cfgValues = makeRules({
-        executorProvider: 'fast',
-        executorModel: 'flash',
-        executorReasoningEffort: 'low',
-        executorFallbacks: ['backup/mini@auto-low'],
-        circuitBreaker: true,
-      });
-
-      const mockCtx = {
-        fiber: { entry: { options: { id: 'orchestrator' } } },
-        logger: { info: () => {}, warn: () => {}, error: () => {} },
-        on(ev, fn) {
-          if (!listeners.has(ev)) listeners.set(ev, []);
-          listeners.get(ev).push(fn);
-          return () => {};
-        },
-        inject(deps, fn) {
-          if (deps.includes('llm')) fn();
-        },
-        get(key) {
-          if (key === 'agents') return { list: () => [...liveAgents.values()], get: (id) => liveAgents.get(id) };
-          if (key === 'planMode') return { get: () => ({ active: false }) };
-          if (key === 'llm') {
-            return {
-              resolveModelInfo: async () => ({ inputModalities: ['text'], reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }),
-            };
-          }
-          return undefined;
-        },
-        effect(eff) { disposers.push(eff()); },
-      };
-
-      apply(mockCtx, cfgValues);
-
-      let llmRetryUsed = false;
-      mockCtx.on('agent/request-error', async (_payload, next) => {
-        if (!llmRetryUsed) {
-          llmRetryUsed = true;
-          return { kind: 'retry', attempt: 1, delayMs: 0 };
-        }
-        return next();
-      });
-
-      const agent = makeDsh02Agent('s-fb', { provider: 'tx', model: 'kimi-k3.1-pro' });
-      liveAgents.set(agent.id, agent);
-
-      async function emitWaterfall(ev, payload) {
-        const list = listeners.get(ev) || [];
-        let i = 0;
-        const dispatch = async () => {
-          if (i >= list.length) return ev === 'agent/request' ? payload.baseConfig : undefined;
-          const fn = list[i++];
-          return fn(payload, dispatch);
-        };
-        return dispatch();
-      }
-
-      for (const fn of listeners.get('agent/created') || []) await fn({ agent });
-      for (const fn of listeners.get('session/event') || []) fn(agent.session, { type: 'plan/mode', data: { active: true } });
-      await flushMicrotasks();
-      for (const fn of listeners.get('session/event') || []) fn(agent.session, { type: 'plan/mode', data: { active: false } });
-      await flushMicrotasks();
-      assert.equal(agent.model.current().provider, 'fast');
-      assert.equal(agent.model.current().model, 'flash');
-
-      await emitWaterfall('agent/request', { agent, turn: 1, step: 2, baseConfig: { ...agent.model.current() } });
-
-      const r1 = await emitWaterfall('agent/request-error', { agent, turn: 1, step: 2, failure: { code: 'SERVER' } });
-      assert.equal(r1.kind, 'retry');
-      assert.equal(agent.canceled.length, 0);
-
-      await emitWaterfall('agent/request-error', { agent, turn: 1, step: 2, failure: { code: 'STREAM_CLOSED' } });
-      assert.equal(agent.canceled.length, 1);
-      assert.deepEqual(agent.canceled[0].cause, { kind: 'hook', reason: 'orchestrator-fallback' });
-      assert.deepEqual(agent.canceled[0].cancelOpts, { keepInbox: true });
-      assert.equal(agent.followups.length, 1);
-      assert.equal(agent.followups[0].source.kind, 'orchestrator');
-      assert.equal(agent.followups[0].source.form, 'fallback');
-      assert.equal(agent.model.current().provider, 'backup');
-      assert.equal(agent.model.current().model, 'mini');
-      assert.equal(agent.model.current().reasoningEffort, 'low');
-
-      // P1: tool/result with DSH `data.message.isError` triggers +1 effort bump
-      for (const fn of listeners.get('session/event') || []) {
-        fn(agent.session, {
-          type: 'tool/result',
-          data: { message: { role: 'tool', isError: true, content: [{ type: 'text', text: 'failed' }] } },
-        });
-      }
-      await emitWaterfall('agent/request', { agent, turn: 1, step: 3, baseConfig: { ...agent.model.current() } });
-      await emitWaterfall('agent/request', { agent, turn: 1, step: 4, baseConfig: { ...agent.model.current() } });
-      for (const fn of listeners.get('session/event') || []) fn(agent.session, { type: 'step/end', data: { turn: 1, step: 4 } });
-      await flushMicrotasks();
-      assert.equal(agent.model.current().reasoningEffort, 'high');
-
-      // P1: pre-step fallback without agent/inbox/claimed sets _lastClaimedTurn so step 2 does NOT reset phase/executeSteps
-      const preAgent = makeDsh02Agent('s-prestep', { provider: 'tx', model: 'kimi-k3.1-pro' });
-      liveAgents.set(preAgent.id, preAgent);
-      for (const fn of listeners.get('agent/created') || []) await fn({ agent: preAgent });
-      await emitWaterfall('agent/pre-step', {
-        agent: preAgent,
-        turn: 9,
-        messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'do task' }] }],
-      });
-      for (const fn of listeners.get('session/event') || []) fn(preAgent.session, { type: 'plan/mode', data: { active: true } });
-      await flushMicrotasks();
-      for (const fn of listeners.get('session/event') || []) fn(preAgent.session, { type: 'plan/mode', data: { active: false } });
-      await flushMicrotasks();
-      assert.equal(preAgent.model.current().model, 'flash');
-      await emitWaterfall('agent/request', { agent: preAgent, turn: 9, step: 1, baseConfig: { ...preAgent.model.current() } });
-      await emitWaterfall('agent/request', { agent: preAgent, turn: 9, step: 2, baseConfig: { ...preAgent.model.current() } });
-      await emitWaterfall('agent/pre-step', {
-        agent: preAgent,
-        turn: 9,
-        messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'do task' }] }],
-      });
-      assert.equal(preAgent.model.current().model, 'flash', 'pre-step step 2 must not reset execute phase');
-
-      // P1: turn/end records clean execution outcome (`reworked: false`)
-      for (const fn of listeners.get('session/event') || []) fn(preAgent.session, { type: 'turn/end', data: { turn: 9 } });
-
-      for (const d of disposers) if (typeof d === 'function') d();
-    } finally {
-      if (prevEnv === undefined) delete process.env.DSH_ORCHESTRATOR_STATE_FILE;
-      else process.env.DSH_ORCHESTRATOR_STATE_FILE = prevEnv;
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  // 7. Persistence round-trip (v3 + graceful v1/v2 migration)
-  await test('Persistence round-trip (v3 sessions, traces, modelHealth) + v1/v2 migration', () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-persist-'));
-    try {
-      const stateFile = join(tmpDir, 'state.json');
-
-      writeFileSync(stateFile, JSON.stringify({
-        schemaVersion: 1,
-        activeMainSessionId: 's-v1',
-        sessions: [{ sessionId: 's-v1', phase: 'plan-review', locked: true, executeSteps: 4 }],
-      }), 'utf8');
-
-      const p1 = createStatePersistence({ filePath: stateFile, debounceMs: 50 });
-      const loadedV1 = p1.loadSync();
-      assert.ok(loadedV1);
-      const s1 = createOrchestratorState({ initialSnapshot: loadedV1 });
-      assert.equal(s1.getSession('s-v1').phase, 'escalated');
-      assert.equal(s1.getSession('s-v1').locked, true);
-
-      s1.health.recordFailure('fast/flash', 'TIMEOUT', 123_000);
-      s1.health.recordFailure('fast/flash', 'TIMEOUT', 124_000);
-      s1.pushTrace({ sessionId: 's-v1', role: 'executor', target: 'fast/flash', reason: 'test', action: 'execute-switch' });
-      p1.flushSync(() => s1.serialize(125_000));
-      p1.dispose();
-
-      const p2 = createStatePersistence({ filePath: stateFile });
-      const loadedV3 = p2.loadSync();
-      assert.equal(loadedV3.schemaVersion, 3);
-      const s2 = createOrchestratorState({ initialSnapshot: loadedV3 });
-      assert.equal(s2.health.peekState('fast/flash', 130_000), 'open');
-      assert.equal(s2.getStatusSnapshot('s-v1', makeRules()).traces.length, 1);
-      assert.equal(s2.getStatusSnapshot('s-v1', makeRules()).savings, undefined);
-      p2.dispose();
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  // 8. HTTP routes: health, status, bidirectional plan-mode, session-lock, reset-health
-  await test('HTTP routes: health, status, bidirectional plan-mode, session-lock, reset-health', async () => {
+  // 7. HTTP routes: health, status, plan-mode, session-advise, session-lock (no reset-health)
+  await test('HTTP routes: status, plan-mode, session-advise, session-lock & 400/404 validation', async () => {
     const state = createOrchestratorState();
-    const rules = makeRules();
-    state.getOrCreateSession('s-http');
-    state.health.recordFailure('fast/flash', 'RATE_LIMIT');
-    state.health.recordFailure('fast/flash', 'RATE_LIMIT');
+    state.getOrCreateSession('s-http').baselineTarget = { provider: 'tx', model: 'kimi-k3.1-pro' };
 
-    let beforeStatusCount = 0;
-    let shouldThrowBeforeStatus = false;
-    const planToggles = [];
     const routes = new Map();
-    const dispose = mountOrchestratorRoutes(
-      { register: (spec) => { routes.set(spec.path, spec.handler); return () => routes.delete(spec.path); } },
-      {
-        state,
-        getRules: () => rules,
-        getLlm: () => ({
-          listProviders: () => [{ id: 'fast', name: 'Fast' }],
-          listModels: async () => [{ provider: 'fast', id: 'flash', name: 'Flash', inputModalities: ['text'] }],
-        }),
-        onBeforeStatus: () => {
-          beforeStatusCount += 1;
-          if (shouldThrowBeforeStatus) throw new Error('status hook boom');
-        },
-        onTogglePlanMode: async (sessionId, active) => {
-          planToggles.push({ sessionId, active });
-          if (active) state.enterNativePlan(sessionId, 'native-plan:dock-toggle');
-          else state.exitNativePlan(sessionId, { switched: true, reason: 'native-plan:dock-toggle' });
-          return { ok: true, outcome: 'committed' };
-        },
+    const mockServer = {
+      register(spec) {
+        routes.set(spec.path, spec.handler);
+        return () => routes.delete(spec.path);
       },
-    );
+    };
 
-    const h = await mockHttpCall(routes, { url: '/orchestrator/health' });
-    assert.equal(h.status, 200);
-    assert.equal(h.json.ok, true);
+    const planToggles = [];
+    const adviseToggles = [];
+    const dispose = mountOrchestratorRoutes(mockServer, {
+      state,
+      getRules: () => makeRules(),
+      getLlm: () => ({
+        listProviders: () => [{ id: 'fast', name: 'Fast' }],
+        listModels: async () => [{ id: 'flash', name: 'Flash', inputModalities: ['text'] }],
+      }),
+      getLiveAgent: (id) => (id === 's-http' ? { id: 's-http' } : undefined),
+      onSessionAdvise: (sessionId, enabled) => adviseToggles.push({ sessionId, enabled }),
+      onTogglePlanMode: (sessionId, active) => {
+        planToggles.push({ sessionId, active });
+        if (active) state.enterNativePlan(sessionId, 'http');
+        else state.exitNativePlan(sessionId, { switched: true, reason: 'http' });
+        return { ok: true, outcome: 'committed' };
+      },
+    });
 
-    const st = await mockHttpCall(routes, { url: '/orchestrator/status?sessionId=s-http' });
-    assert.equal(st.status, 200);
-    assert.equal(beforeStatusCount, 1);
-    assert.equal(st.json.modelHealth.length, 1);
-    assert.equal(st.json.modelHealth[0].state, 'open');
+    assert.equal(routes.has('/orchestrator/reset-health'), false, 'reset-health route must be removed');
+    assert.equal(routes.has('/orchestrator/session-mode'), false, 'session-mode route replaced by session-advise');
 
-    // Unknown requested sessionId must NOT fall back to activeMainSessionId
-    const unknownSt = await mockHttpCall(routes, { url: '/orchestrator/status?sessionId=unknown-tab' });
-    assert.equal(unknownSt.status, 200);
-    assert.equal(unknownSt.json.session, null);
-    assert.equal(state.getActiveSessionId(), 's-http');
+    const health = await mockHttpCall(routes, { url: '/orchestrator/health' });
+    assert.equal(health.status, 200);
+    assert.equal(health.json.ok, true);
 
-    // /orchestrator/status error returns clean 500 JSON
-    shouldThrowBeforeStatus = true;
-    const errSt = await mockHttpCall(routes, { url: '/orchestrator/status?sessionId=s-http' });
-    assert.equal(errSt.status, 500);
-    assert.equal(errSt.json.error, 'status hook boom');
-    shouldThrowBeforeStatus = false;
+    const status = await mockHttpCall(routes, { url: '/orchestrator/status?sessionId=s-http' });
+    assert.equal(status.status, 200);
+    assert.equal(status.json.session.adviseEnabled, true);
+    assert.equal(status.json.availableModels[0].model, 'flash');
 
+    // session-advise: toggle off, reject unknown session & invalid value
+    const advUnknown = await mockHttpCall(routes, {
+      method: 'POST',
+      url: '/orchestrator/session-advise',
+      body: { sessionId: 'ghost', enabled: false },
+    });
+    assert.equal(advUnknown.status, 404);
+
+    const advInvalid = await mockHttpCall(routes, {
+      method: 'POST',
+      url: '/orchestrator/session-advise',
+      body: { sessionId: 's-http', enabled: 'bogus' },
+    });
+    assert.equal(advInvalid.status, 400);
+
+    const advOk = await mockHttpCall(routes, {
+      method: 'POST',
+      url: '/orchestrator/session-advise',
+      body: { sessionId: 's-http', enabled: false },
+    });
+    assert.equal(advOk.status, 200);
+    assert.equal(advOk.json.session.adviseEnabled, false);
+    assert.deepEqual(adviseToggles, [{ sessionId: 's-http', enabled: false }]);
+
+    // plan-mode toggle
     const pmOn = await mockHttpCall(routes, {
       method: 'POST',
       url: '/orchestrator/plan-mode',
       body: { sessionId: 's-http', active: true },
     });
     assert.equal(pmOn.status, 200);
-    assert.equal(pmOn.json.ok, true);
     assert.equal(pmOn.json.session.nativePlanActive, true);
 
-    const pmOff = await mockHttpCall(routes, {
+    // session-lock rejects unknown sessions and locks known sessions
+    const lockUnknown = await mockHttpCall(routes, {
       method: 'POST',
-      url: '/orchestrator/plan-mode',
-      body: { sessionId: 's-http', active: false },
+      url: '/orchestrator/session-lock',
+      body: { sessionId: 'ghost', locked: true },
     });
-    assert.equal(pmOff.status, 200);
-    assert.equal(pmOff.json.session.nativePlanActive, false);
-    assert.deepEqual(planToggles, [
-      { sessionId: 's-http', active: true },
-      { sessionId: 's-http', active: false },
-    ]);
+    assert.equal(lockUnknown.status, 404);
 
-    const lock = await mockHttpCall(routes, {
+    const lockOk = await mockHttpCall(routes, {
       method: 'POST',
       url: '/orchestrator/session-lock',
       body: { sessionId: 's-http', locked: true },
     });
-    assert.equal(lock.json.session.locked, true);
+    assert.equal(lockOk.status, 200);
+    assert.equal(lockOk.json.session.locked, true);
 
-    const rh = await mockHttpCall(routes, { method: 'POST', url: '/orchestrator/reset-health' });
-    assert.equal(rh.status, 200);
-    assert.equal(rh.json.modelHealth[0].state, 'closed');
     dispose();
   });
 
-  // 9. Browser client.js VM smoke test + Host index.js bidirectional planMode integration
-  await test('client.js single-row clickable Dock & lean Settings + Host index.js bidirectional planMode.set', async () => {
+  // 8. Browser client.js VM test + Host index.js end-to-end integration
+  await test('client.js Dock advise toggle & lean Settings + Host index.js subagent-only advise & planMode integration', async () => {
     const src = readFileSync(resolve(PLUGIN_ROOT, 'client.js'), 'utf8');
     let loaded = null;
     const registeredSlots = [];
@@ -832,10 +839,10 @@ async function runTests() {
       return acc;
     }
 
-    // Check single-row dock CSS & absence of KPI grid in client.js
     assert.match(src, /flex-wrap:nowrap/);
-    assert.ok(!src.includes('orch-kpi-grid'), 'KPI grid removed from lean client.js');
-    assert.ok(!src.includes('reset-stats'), 'reset-stats removed from lean client.js');
+    assert.ok(!src.includes('resetHealth'), 'resetHealth removed from lean client.js');
+    assert.ok(!src.includes('circuitBreaker'), 'circuitBreaker removed from lean client.js');
+    assert.ok(!src.includes('session-mode'), 'session-mode replaced by session-advise in client.js');
 
     const fetchCalls = [];
     const sandbox = {
@@ -853,16 +860,18 @@ async function runTests() {
             enabled: true,
             configured: true,
             activeSessionId: 'sess-dock',
+            rules: { adviseEnabled: true },
             session: {
               sessionId: 'sess-dock',
+              adviseEnabled: true,
               nativePlanActive: false,
-              phase: 'plan',
+              phase: 'execute',
               locked: false,
-              activeTarget: { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'high' },
+              activeTarget: { provider: 'fast', model: 'flash', reasoningEffort: 'low' },
             },
-            modelHealth: [],
             traces: [],
             availableModels: [],
+            subagentModelSelectionEnabled: false,
           }),
         };
       },
@@ -892,15 +901,13 @@ async function runTests() {
         revision: rev,
         value: {
           enabled: true,
+          adviseEnabled: true,
           executorProvider: 'fast',
           executorModel: 'flash',
-          executorReasoningEffort: 'auto-max',
-          executorFallbacks: ['backup/mini@low'],
-          adaptiveEffort: true,
-          circuitBreaker: true,
+          executorReasoningEffort: 'auto-low',
           routeSubagents: true,
         },
-        base: { enabled: true, adaptiveEffort: true, circuitBreaker: true },
+        base: { enabled: true, adviseEnabled: true },
         user: { executorModel: 'flash' },
       }),
       subscribe: () => () => {},
@@ -936,31 +943,45 @@ async function runTests() {
     assert.ok(registeredLocales.includes('orchestrator:zh'));
     assert.equal(registeredSlots.length, 2);
 
-    // Verify DSH session-scoped inject(sessionId) & native remote.commands.execute('/plan' | '/plan off')
-    assert.equal(typeof registeredSlots[0].meta.inject, 'function');
+    // Populate statusStore.snapshot via native toggleNativePlan (tests remote.commands.execute('/plan'))
     const injectedDockProps = registeredSlots[0].meta.inject('sess-dock');
-    assert.equal(injectedDockProps.sessionId, 'sess-dock');
     assert.equal(await injectedDockProps.toggleNativePlan(true), true);
-    assert.equal(await injectedDockProps.toggleNativePlan(false), true);
     assert.deepEqual(JSON.parse(JSON.stringify(executedCommands)), [
       { sessionId: 'sess-dock', command: '/plan', args: [] },
-      { sessionId: 'sess-dock', command: '/plan off', args: [] },
     ]);
 
-    await registeredSlots[0].render(injectedDockProps);
-    const settingsTree = renderTree(registeredSlots[1].render({}));
-    const fbSelect = findNodes(settingsTree, (n) => n.type === 'select' && String(n.props?.className || '').includes('orch-fb-effort'))[0];
-    assert.ok(fbSelect, 'expected per-fallback effort select');
-    fbSelect.props.onChange({ target: { value: 'auto-high' } });
+    // Dock renders advise toggle button and clicking toggles session advise via POST /orchestrator/session-advise
+    const dockTree = renderTree(registeredSlots[0].render({
+      ...injectedDockProps,
+      useProjection: (k) => (k === 'plan' ? { active: false, pending: false } : undefined),
+    }));
+    const adviseBtn = findNodes(dockTree, (n) => n.type === 'button' && String(n.props?.className || '').includes('orch-mode-btn'))[0];
+    assert.ok(adviseBtn, 'expected Dock advise button');
+    assert.equal(adviseBtn.children[0], 'dockAdviseOn');
+    await adviseBtn.props.onClick();
+    const advPost = fetchCalls.find((c) => c.url === '/orchestrator/session-advise');
+    assert.ok(advPost, 'advise button posts to /orchestrator/session-advise');
+    assert.deepEqual(JSON.parse(advPost.init.body), { sessionId: 'sess-dock', enabled: false });
 
+    // Settings advise switch edits adviseEnabled -> save submits `{ op: 'set', path: ['adviseEnabled'], value: false }`
+    const settingsTree = renderTree(registeredSlots[1].render({}));
+    // A Session with no recorded allowlist surfaces the host-reported hint in Settings.
+    assert.equal(
+      findNodes(settingsTree, (n) => n.children?.[0] === 'routeSubagentsAllowlistHint').length,
+      1,
+      'settings shows the allowlist hint when the host reports no policy',
+    );
+    const adviseSwitch = findNodes(settingsTree, (n) => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'adviseEnabled')[0];
+    assert.ok(adviseSwitch, 'expected adviseEnabled switch in Settings');
+    adviseSwitch.props.onClick();
     const updatedTree = renderTree(registeredSlots[1].render({}));
     const formNode = findNodes(updatedTree, (n) => n.type === 'form')[0];
     await formNode.props.onSubmit({ preventDefault() {} });
     assert.deepEqual(JSON.parse(JSON.stringify(mutatedCalls[0].ops)), [
-      { op: 'set', path: ['executorFallbacks'], value: ['backup/mini@auto-high'] },
+      { op: 'set', path: ['adviseEnabled'], value: false },
     ]);
 
-    // Host index.js end-to-end integration: 0 tools/guards/prompts + bidirectional planMode.set + manual UI switch
+    // Host index.js end-to-end integration: no custom `advise` tool registered, subagent guidance & planMode
     const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-host-'));
     const prevEnv = process.env.DSH_ORCHESTRATOR_STATE_FILE;
     process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpDir, 'state.json');
@@ -971,20 +992,35 @@ async function runTests() {
       const disposers = [];
       const liveAgents = new Map();
       let planModeActive = false;
-      let planModePending = undefined;
 
-      let toolRegCount = 0;
-      let guardRegCount = 0;
-      let promptSectionCount = 0;
+      const registeredTools = [];
+      const registeredSections = [];
 
       const cfg = makeRules({
+        adviseEnabled: false,
         executorProvider: 'zai-coding-cn',
         executorModel: 'glm-5.4',
         executorReasoningEffort: 'high',
         plannerReasoningEffort: 'auto-max',
       });
 
-      const mainAgent = makeDsh02Agent('host-1', { provider: 'tx', model: 'kimi-k3.1-pro' });
+      const mainAgent = makeDsh02Agent('host-1', {
+        provider: 'tx',
+        model: 'kimi-k3.1-pro',
+        agentPreset: 'standard',
+        allowedModels: TEST_ALLOWED_ROUTES,
+        tools: {
+          subagent: {
+            parameters: {
+              properties: {
+                provider: { type: 'string' },
+                model: { type: 'string' },
+                reasoning_effort: { type: 'string' },
+              },
+            },
+          },
+        },
+      });
       liveAgents.set(mainAgent.id, mainAgent);
 
       const emitSessionEvent = (ev) => {
@@ -994,13 +1030,6 @@ async function runTests() {
       const mockCtx = {
         fiber: { entry: { options: { id: 'orchestrator' } } },
         logger: { info: () => {}, warn: () => {}, error: () => {} },
-        tools: {
-          register: () => { toolRegCount += 1; return () => {}; },
-          guard: () => { guardRegCount += 1; return () => {}; },
-        },
-        systemPrompt: {
-          section: () => { promptSectionCount += 1; return () => {}; },
-        },
         on(ev, fn) {
           if (!listeners.has(ev)) listeners.set(ev, []);
           listeners.get(ev).push(fn);
@@ -1008,6 +1037,22 @@ async function runTests() {
         },
         inject(deps, fn) {
           if (deps.includes('llm')) fn();
+          if (deps.includes('tools')) {
+            fn({
+              tools: {
+                register: (def) => { registeredTools.push(def); return () => {}; },
+              },
+              systemPrompt: {
+                section: (sec) => { registeredSections.push(sec); return () => {}; },
+              },
+              on: (ev, handler) => {
+                if (!listeners.has(ev)) listeners.set(ev, []);
+                listeners.get(ev).push(handler);
+                return () => {};
+              },
+              effect: (eff) => disposers.push(eff()),
+            });
+          }
           if (deps.includes('webServer')) {
             fn({
               webServer: {
@@ -1021,10 +1066,9 @@ async function runTests() {
           if (key === 'agents') return { list: () => [...liveAgents.values()], get: (id) => liveAgents.get(id) };
           if (key === 'planMode') {
             return {
-              get: () => (planModePending === undefined ? { active: planModeActive } : { active: planModeActive, pending: planModePending }),
+              get: () => ({ active: planModeActive }),
               set: (_agent, active) => {
                 planModeActive = Boolean(active);
-                planModePending = undefined;
                 emitSessionEvent({ type: 'plan/mode', data: { active: planModeActive } });
                 return 'committed';
               },
@@ -1035,7 +1079,7 @@ async function runTests() {
               resolveModelInfo: async () => ({
                 inputModalities: ['text'],
                 context: { contextWindow: 128_000 },
-                reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }] },
+                reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
               }),
             };
           }
@@ -1045,161 +1089,38 @@ async function runTests() {
       };
 
       apply(mockCtx, cfg);
-
-      assert.equal(toolRegCount, 0);
-      assert.equal(guardRegCount, 0);
-      assert.equal(promptSectionCount, 0);
+      assert.equal(registeredTools.length, 0, 'no custom advise tool should be registered');
+      assert.equal(registeredSections.length, 1);
+      assert.equal(registeredSections[0].name, 'orchestrator:advise-guidance');
 
       for (const fn of listeners.get('agent/created') || []) await fn({ agent: mainAgent });
-      assert.equal(mainAgent.model.current().reasoningEffort, 'high');
+      assert.equal(mainAgent.model.current().model, 'glm-5.4');
 
-      // Dock click calls POST /orchestrator/plan-mode { active: true } -> triggers DSH planMode.set -> Planner strong
-      const onRes = await mockHttpCall(routes, {
+      // With adviseEnabled=false (routeSubagents=true), advisor escalation is absent while subagent tier guidance is present
+      const initialSection = registeredSections[0].text({ agent: mainAgent });
+      assert.doesNotMatch(initialSection, /Senior Advisor Escalation/);
+      assert.match(initialSection, /Subagent Model Selection/);
+
+      // Enable session advise via HTTP -> section renders subagent escalation prompt
+      const swRes = await mockHttpCall(routes, {
         method: 'POST',
-        url: '/orchestrator/plan-mode',
-        body: { sessionId: mainAgent.id, active: true },
+        url: '/orchestrator/session-advise',
+        body: { sessionId: mainAgent.id, enabled: true },
       });
-      assert.equal(onRes.status, 200);
-      assert.equal(planModeActive, true);
-      assert.equal(onRes.json.session.nativePlanActive, true);
+      assert.equal(swRes.status, 200);
+      assert.equal(swRes.json.session.adviseEnabled, true);
+      assert.match(registeredSections[0].text({ agent: mainAgent }), /Senior Advisor Escalation/);
+      assert.match(registeredSections[0].text({ agent: mainAgent }), /kimi-k3\.1-pro/);
+
+      // Entering `/plan` switches to Strong and hides Executor advisor guidance; exiting restores both
+      await mockHttpCall(routes, { method: 'POST', url: '/orchestrator/plan-mode', body: { sessionId: mainAgent.id, active: true } });
       assert.equal(mainAgent.model.current().model, 'kimi-k3.1-pro');
+      assert.equal(mainAgent.model.current().reasoningEffort, 'max');
+      assert.doesNotMatch(registeredSections[0].text({ agent: mainAgent }), /Senior Advisor Escalation/);
 
-      // Dock click calls POST /orchestrator/plan-mode { active: false } -> exits `/plan` & switches to Executor
-      const offRes = await mockHttpCall(routes, {
-        method: 'POST',
-        url: '/orchestrator/plan-mode',
-        body: { sessionId: mainAgent.id, active: false },
-      });
-      assert.equal(offRes.status, 200);
-      assert.equal(planModeActive, false);
-      assert.equal(offRes.json.session.nativePlanActive, false);
-      assert.equal(mainAgent.model.current().provider, 'zai-coding-cn');
+      await mockHttpCall(routes, { method: 'POST', url: '/orchestrator/plan-mode', body: { sessionId: mainAgent.id, active: false } });
       assert.equal(mainAgent.model.current().model, 'glm-5.4');
-      assert.equal(mainAgent.model.current().reasoningEffort, 'high');
-
-      // Manual UI model switch updates Planner baseline for next turn
-      mainAgent.model.select({ provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'medium' });
-      emitSessionEvent({
-        type: 'model/selection',
-        data: { provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'medium' },
-      });
-      for (const fn of listeners.get('agent/inbox/claimed') || []) {
-        fn({
-          agent: mainAgent,
-          turn: 2,
-          message: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '设计一个新的缓存模块' }] },
-        });
-      }
-      assert.equal(mainAgent.model.current().provider, 'deepseek-official');
-      assert.equal(mainAgent.model.current().model, 'deepseek-chat');
-
-      // Hydrating corrupted persisted state `{ nativePlanActive: false, phase: 'plan' }` auto-heals to 'idle'
-      const healed = createOrchestratorState({
-        initialSnapshot: {
-          schemaVersion: 3,
-          sessions: [{
-            sessionId: 'stale-1',
-            nativePlanActive: false,
-            phase: 'plan',
-            locked: false,
-          }],
-        },
-      });
-      assert.equal(healed.getSession('stale-1').phase, 'idle');
-
-      // Dock reads live useProjection('plan') (`pending ? !active : active`) even when backend status has stale phase:'plan'
-      const staleDockTree = renderTree(registeredSlots[0].render({
-        ...injectedDockProps,
-        useProjection: (k) => (k === 'plan' ? { active: false, pending: false } : undefined),
-      }));
-      const idleBtn = findNodes(staleDockTree, (n) => n.type === 'button' && String(n.props?.className || '').includes('orch-plan-btn'))[0];
-      assert.ok(idleBtn);
-      assert.equal(idleBtn.children[0], 'dockPlanIdle');
-      await idleBtn.props.onClick();
-      assert.equal(executedCommands.at(-1).command, '/plan');
-
-      const pendingExitTree = renderTree(registeredSlots[0].render({
-        ...injectedDockProps,
-        useProjection: (k) => (k === 'plan' ? { active: true, pending: true } : undefined),
-      }));
-      const pendingExitBtn = findNodes(pendingExitTree, (n) => n.type === 'button' && String(n.props?.className || '').includes('orch-plan-btn'))[0];
-      assert.equal(pendingExitBtn.children[0], 'dockPlanIdle');
-
-      const pendingEnterTree = renderTree(registeredSlots[0].render({
-        ...injectedDockProps,
-        useProjection: (k) => (k === 'plan' ? { active: false, pending: true } : undefined),
-      }));
-      const pendingEnterBtn = findNodes(pendingEnterTree, (n) => n.type === 'button' && String(n.props?.className || '').includes('orch-plan-btn'))[0];
-      assert.equal(pendingEnterBtn.children[0], 'dockPlanActive');
-
-      // Lock in `/plan` -> DSH `/plan off` -> unlock: nativePlanActive=false, phase='idle', stayed on Planner while locked
-      await mockHttpCall(routes, {
-        method: 'POST',
-        url: '/orchestrator/plan-mode',
-        body: { sessionId: mainAgent.id, active: true },
-      });
-      await mockHttpCall(routes, {
-        method: 'POST',
-        url: '/orchestrator/session-lock',
-        body: { sessionId: mainAgent.id, locked: true },
-      });
-      planModeActive = false;
-      emitSessionEvent({ type: 'plan/mode', data: { active: false } });
-      await flushMicrotasks();
-      assert.equal(mainAgent.model.current().model, 'deepseek-chat', 'kept Planner baseline while locked');
-      const unlockAfterExit = await mockHttpCall(routes, {
-        method: 'POST',
-        url: '/orchestrator/session-lock',
-        body: { sessionId: mainAgent.id, locked: false },
-      });
-      assert.equal(unlockAfterExit.json.session.nativePlanActive, false);
-      assert.equal(unlockAfterExit.json.session.phase, 'idle');
-
-      // Lock while idle -> DSH `/plan` toggled without event -> unlock reconciles via planMode.get()
-      await mockHttpCall(routes, {
-        method: 'POST',
-        url: '/orchestrator/session-lock',
-        body: { sessionId: mainAgent.id, locked: true },
-      });
-      planModeActive = true;
-      const unlockAfterEnter = await mockHttpCall(routes, {
-        method: 'POST',
-        url: '/orchestrator/session-lock',
-        body: { sessionId: mainAgent.id, locked: false },
-      });
-      assert.equal(unlockAfterEnter.json.session.nativePlanActive, true);
-      assert.equal(unlockAfterEnter.json.session.phase, 'plan');
-
-      // Queued pending=false during /plan must NOT be prematurely committed by 2.5s /status poll; step/end still switches to Executor!
-      planModePending = false;
-      const midTurnPoll = await mockHttpCall(routes, { url: `/orchestrator/status?sessionId=${mainAgent.id}` });
-      assert.equal(midTurnPoll.json.session.nativePlanActive, true);
-      emitSessionEvent({ type: 'step/end', data: { turn: 3, step: 1 } });
-      await flushMicrotasks();
-      assert.equal(mainAgent.model.current().provider, 'zai-coding-cn');
-      assert.equal(mainAgent.model.current().model, 'glm-5.4');
-      planModePending = undefined;
-
-      // Dock rejects mismatched snap.session when hint differs from snap.session.sessionId
-      const mismatchDockTree = renderTree(registeredSlots[0].render({
-        sessionId: 'tab-other',
-        toggleNativePlan: injectedDockProps.toggleNativePlan,
-        useProjection: () => undefined,
-      }));
-      const mismatchLockBtn = findNodes(mismatchDockTree, (n) => n.type === 'button' && String(n.props?.className || '').includes('orch-dock-lock'))[0];
-      assert.ok(mismatchLockBtn);
-      assert.equal(mismatchLockBtn.children[0], 'dockLockShort', 'does not adopt locked=true from another session');
-
-      // Steady-state agent/request steps deduplicate identical traces
-      const reqList = listeners.get('agent/request') || [];
-      const traceBefore = (await mockHttpCall(routes, { url: `/orchestrator/status?sessionId=${mainAgent.id}` })).json.traces.length;
-      for (let step = 10; step <= 13; step += 1) {
-        let idx = 0;
-        const dispatch = async () => (idx < reqList.length ? reqList[idx++]({ agent: mainAgent, turn: 4, step, baseConfig: { ...mainAgent.model.current() } }, dispatch) : { ...mainAgent.model.current() });
-        await dispatch();
-      }
-      const traceAfter = (await mockHttpCall(routes, { url: `/orchestrator/status?sessionId=${mainAgent.id}` })).json.traces.length;
-      assert.equal(traceAfter - traceBefore, 0, 'steady-state steps after execute-switch emit 0 duplicate traces');
+      assert.match(registeredSections[0].text({ agent: mainAgent }), /Senior Advisor Escalation/);
 
       for (const d of disposers) if (typeof d === 'function') d();
     } finally {
@@ -1209,8 +1130,7 @@ async function runTests() {
     }
   });
 
-
-  // 10. P0: real SessionStore — selection must leave the append publication window
+  // 9. P0: real SessionStore — deferred transitions leave append publication window (no reenter)
   await test('P0: session/event transitions leave the real SessionStore append (no reenter)', async () => {
     let real;
     try {
@@ -1223,25 +1143,13 @@ async function runTests() {
       console.log('skip - install devDependencies (pnpm install --no-frozen-lockfile) to run the real-store test');
       return;
     }
+
     const { Context, SessionStore } = real;
     const { apply } = await import('../index.js');
     const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-real-'));
     const prevEnv = process.env.DSH_ORCHESTRATOR_STATE_FILE;
     process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpDir, 'state.json');
     try {
-      // Control: the store really refuses a reentrant append from a listener.
-      const control = new Context();
-      const controlWarnings = [];
-      control.logger.warn = (message) => { controlWarnings.push(String(message)); };
-      await control.plugin(SessionStore);
-      const controlSession = control.sessions.create('p0-control');
-      control.on('session/event', (s) => s.append('model/selection', { provider: 'tx', model: 'x' }));
-      controlSession.append('step/end', { turn: 1, step: 1 });
-      assert.equal(controlWarnings.length, 1);
-      assert.match(controlWarnings[0], /session append cannot reenter/);
-      assert.deepEqual(controlSession.snapshotEvents().map((e) => e.type), ['step/end']);
-
-      // Plugin under test, wired to a real Session.
       const realCtx = new Context();
       const warnings = [];
       realCtx.logger.warn = (message) => { warnings.push(String(message)); };
@@ -1274,8 +1182,6 @@ async function runTests() {
             });
           },
         },
-        cancel() {},
-        followup() {},
       };
 
       const listeners = new Map();
@@ -1306,7 +1212,7 @@ async function runTests() {
               resolveModelInfo: async () => ({
                 inputModalities: ['text'],
                 context: { contextWindow: 128_000 },
-                reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'max' }] },
+                reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
               }),
             };
           }
@@ -1320,62 +1226,24 @@ async function runTests() {
         executorModel: 'glm-5.4',
         executorReasoningEffort: 'high',
         plannerReasoningEffort: 'auto-max',
-        maxExecuteSteps: 2,
       }));
       for (const fn of listeners.get('session/event') || []) realCtx.on('session/event', fn);
-      await flushMicrotasks(); // let warmConfiguredModels resolve model info
-
-      // Enter /plan through the real store: the listener returns before its microtask,
-      // the append completes cleanly, and the selection lands right after it.
-      session.append('plan/mode', { active: true });
-      assert.equal(warnings.filter((w) => /reenter/.test(w)).length, 0, 'append must not be reentered');
-      assert.equal(agent.model.current().reasoningEffort, undefined, 'selection is deferred, not synchronous');
       await flushMicrotasks();
-      assert.equal(agent.model.current().reasoningEffort, 'max', 'plan effort applied after the append');
-      const enteredStatus = await mockHttpCall(routes, { url: `/orchestrator/status?sessionId=${agent.id}` });
-      assert.equal(enteredStatus.json.session.phase, 'plan');
 
-      // Exit /plan: state commits only after the durable selection landed.
+      session.append('plan/mode', { active: true });
+      assert.equal(warnings.filter((w) => /reenter/.test(w)).length, 0);
+      await flushMicrotasks();
+      assert.equal(agent.model.current().provider, 'tx');
+      assert.equal(agent.model.current().reasoningEffort, 'max');
+
       planModeActive = false;
       session.append('plan/mode', { active: false });
       assert.equal(warnings.filter((w) => /reenter/.test(w)).length, 0);
-      assert.equal(agent.model.current().provider, 'tx', 'executor switch is deferred');
-      // A /status poll can reconcile `planMode` to inactive before the microtask
-      // runs; the deferred switch must still happen.
       await mockHttpCall(routes, { url: `/orchestrator/status?sessionId=${agent.id}` });
       await flushMicrotasks();
-      const exited = agent.model.current();
-      assert.equal(exited.provider, 'zai-coding-cn');
-      assert.equal(exited.model, 'glm-5.4');
-      assert.equal(exited.reasoningEffort, 'high');
-      const exitedStatus = await mockHttpCall(routes, { url: `/orchestrator/status?sessionId=${agent.id}` });
-      assert.equal(exitedStatus.json.session.phase, 'execute');
-      assert.equal(exitedStatus.json.session.activeTarget.role, 'executor', 'phase and target stay consistent');
+      assert.equal(agent.model.current().provider, 'zai-coding-cn');
+      assert.equal(agent.model.current().model, 'glm-5.4');
       assert.equal(warnings.filter((w) => /reenter/.test(w)).length, 0);
-
-      // step/end is the other append-time site: drive two executor requests, then
-      // let the max-steps checkpoint move the session back to the Planner.
-      const requestListeners = listeners.get('agent/request') || [];
-      for (let step = 1; step <= 2; step += 1) {
-        let index = 0;
-        const dispatch = async () => {
-          if (index >= requestListeners.length) return { ...agent.model.current() };
-          const fn = requestListeners[index];
-          index += 1;
-          return fn({ agent, turn: 2, step, baseConfig: { ...agent.model.current() } }, dispatch);
-        };
-        await dispatch();
-      }
-      session.append('step/end', { turn: 2, step: 2 });
-      assert.equal(warnings.filter((w) => /reenter/.test(w)).length, 0, 'step/end must not reenter the store');
-      assert.equal(agent.model.current().provider, 'zai-coding-cn', 'checkpoint switch is deferred too');
-      await flushMicrotasks();
-      const checkedOut = agent.model.current();
-      assert.equal(checkedOut.provider, 'tx', 'checkpoint returns to the Planner baseline');
-      assert.equal(checkedOut.model, 'kimi-k3.1-pro');
-      assert.equal(checkedOut.reasoningEffort, 'max');
-      const checkpointStatus = await mockHttpCall(routes, { url: `/orchestrator/status?sessionId=${agent.id}` });
-      assert.equal(checkpointStatus.json.session.phase, 'escalated');
     } finally {
       if (prevEnv === undefined) delete process.env.DSH_ORCHESTRATOR_STATE_FILE;
       else process.env.DSH_ORCHESTRATOR_STATE_FILE = prevEnv;
@@ -1383,232 +1251,1123 @@ async function runTests() {
     }
   });
 
-  // 11. Human decisions are not model failures
-  await test('Human decisions (approval/abort/sandbox) never count as model tool errors', async () => {
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' } }), false);
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'ApprovalError', code: 'APPROVAL_CANCELLED' } }), false);
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'ApprovalError', code: 'APPROVAL_UNAVAILABLE' } }), false);
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'AbortError', code: 'TOOL_ABORTED' } }), false);
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'FsError', code: 'FS_SANDBOX_DENIED' } }), false);
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'ToolArgsError', code: 'INVALID_ARGS' } }), true);
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'ToolOutcomeUnknownError', code: 'TOOL_OUTCOME_UNKNOWN' } }), true);
-    assert.equal(isToolResultError({ message: { isError: true } }), true);
-    assert.equal(isToolResultError({ message: { isError: false } }), false);
-
-    // Two consecutive "no"s must not bump effort nor escalate the Executor.
-    const state = createOrchestratorState();
-    const rules = makeRules({ executorProvider: 'zai-coding-cn', executorModel: 'glm-5.4', executorReasoningEffort: 'low' });
-    const router = createRouter({
-      state,
-      getRules: () => rules,
-      resolveModelInfo: async () => ({ inputModalities: ['text'], reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }] } }),
-    });
-    const agent = makeDsh02Agent('s-hitl', { provider: 'tx', model: 'kimi-k3.1-pro' });
-    await router.warmConfiguredModels(rules, [agent]);
-    router.onNewUserTurnSync({ agent, nativePlanActive: false });
-    router.onExitNativePlan({ agent, reason: 'test' });
-    assert.equal(agent.model.current().provider, 'zai-coding-cn');
-    assert.equal(agent.model.current().reasoningEffort, 'low');
-    for (let i = 0; i < 2; i += 1) {
-      state.recordToolOutcome('s-hitl', isToolResultError({
-        message: { isError: true },
-        error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' },
-      }));
-      router.onStepEndSync({ agent, turn: 1 });
-    }
-    assert.equal(state.getSession('s-hitl').consecutiveToolErrors, 0);
-    assert.equal(state.getSession('s-hitl').phase, 'execute');
-    assert.equal(agent.model.current().provider, 'zai-coding-cn');
-    assert.equal(agent.model.current().reasoningEffort, 'low');
-  });
-
-  // 12. turn/end reason matrix
-  await test('turn/end reason decides executor rework telemetry', () => {
-    const state = createOrchestratorState();
-    const rules = makeRules({ executorProvider: 'fast', executorModel: 'flash', executorReasoningEffort: 'low' });
-    const router = createRouter({ state, getRules: () => rules });
-    const session = state.getOrCreateSession('s-turn');
-    session.phase = 'execute';
-    session.executeSteps = 2;
-    session.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
-    const rec = () => state.health.getRecord('fast/flash');
-
-    router.onTurnEndSync({ sessionId: 's-turn', turn: 1, reasonKind: 'completed' });
-    assert.equal(rec().executionRuns, 1);
-    assert.equal(rec().reworkCount, 0);
-
-    router.onTurnEndSync({ sessionId: 's-turn', turn: 2, reasonKind: 'error' });
-    assert.equal(rec().executionRuns, 2);
-    assert.equal(rec().reworkCount, 1, 'failed turn counts as rework');
-
-    for (const [turn, kind] of [[3, 'aborted'], [4, 'blocked'], [5, 'interrupted'], [6, 'forked']]) {
-      router.onTurnEndSync({ sessionId: 's-turn', turn, reasonKind: kind });
-    }
-    assert.equal(rec().executionRuns, 2, 'aborted/blocked/interrupted/forked are not counted');
-
-    router.onTurnEndSync({ sessionId: 's-turn', turn: 7, reasonKind: 'max-tokens' });
-    assert.equal(rec().executionRuns, 3, 'max-tokens is a completed run');
-    assert.equal(rec().reworkCount, 1);
-  });
-
-  // 13. Unknown sessions cannot mint a lock record
-  await test('session-lock rejects unknown sessions instead of creating a ghost record', async () => {
-    const state = createOrchestratorState();
-    const routes = new Map();
-    const dispose = mountOrchestratorRoutes({
-      register: (spec) => { routes.set(spec.path, spec.handler); return () => routes.delete(spec.path); },
-    }, {
-      state,
-      getRules: () => makeRules(),
-      getLlm: () => null,
-      getLiveAgent: () => undefined,
-      flushNow: () => {},
-      onSessionLock: () => {},
-    });
-    try {
-      const res = await mockHttpCall(routes, {
-        method: 'POST',
-        url: '/orchestrator/session-lock',
-        body: { sessionId: 'ghost-session', locked: true },
-      });
-      assert.equal(res.status, 404);
-      assert.equal(state.getSession('ghost-session'), undefined);
-      assert.equal((await mockHttpCall(routes, { url: '/orchestrator/status?sessionId=ghost-session' })).json.session, null);
-    } finally {
-      dispose();
-    }
-  });
-
-  // 14. Per-turn outcome dedupe survives persistence; dirty execute+planner state is repaired
-  await test('executor outcome dedupe persists per turn and dirty execute+planner is repaired', () => {
-    const state = createOrchestratorState();
-    const rules = makeRules({ executorProvider: 'fast', executorModel: 'flash', executorReasoningEffort: 'low' });
-    const router = createRouter({ state, getRules: () => rules });
-    const session = state.getOrCreateSession('s-persist');
-    session.phase = 'execute';
-    session.executeSteps = 2;
-    session.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
-    router.onTurnEndSync({ sessionId: 's-persist', turn: 3, reasonKind: 'completed' });
-    router.onTurnEndSync({ sessionId: 's-persist', turn: 3, reasonKind: 'completed' });
-    assert.equal(state.health.getRecord('fast/flash').executionRuns, 1);
-    assert.equal(session.lastExecuteOutcomeTurn, 3);
-
-    const roundTrip = createOrchestratorState({ initialSnapshot: state.serialize() });
-    assert.equal(roundTrip.getSession('s-persist').lastExecuteOutcomeTurn, 3);
-    const roundRouter = createRouter({ state: roundTrip, getRules: () => rules });
-    roundRouter.onTurnEndSync({ sessionId: 's-persist', turn: 3, reasonKind: 'completed' });
-    assert.equal(roundTrip.health.getRecord('fast/flash').executionRuns, 1, 'restart does not double count');
-
-    const repaired = createOrchestratorState({
-      initialSnapshot: {
-        schemaVersion: 3,
-        sessions: [{
-          sessionId: 's-dirty',
-          phase: 'execute',
-          nativePlanActive: false,
-          activeTarget: { provider: 'tx', model: 'm', role: 'planner' },
-          baselineTarget: { provider: 'tx', model: 'm' },
-          lastDecisionReason: 'native-plan:event-off',
-        }],
-      },
-    });
-    assert.equal(repaired.getSession('s-dirty').phase, 'idle');
-  });
-
-  // 15. Lagged first step, manual switch in execute, UNSUPPORTED_REASONING_EFFORT strip, abort codes & idempotent exit
-  await test('Lagged first step preserves execute phase, effort-strip retry avoids 30m ban, abort codes & idempotent exit', async () => {
-    // 1. DSH actual abort & sandbox-unavailable codes without relying on AbortError name
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'ToolError', code: 'ABORTED' } }), false);
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'ToolError', code: 'ABORTED_BEFORE_DISPATCH' } }), false);
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'SandboxError', code: 'SANDBOX_ESCALATION_UNAVAILABLE' } }), false);
-    assert.equal(isToolResultError({ message: { isError: true }, error: { name: 'SandboxError', code: 'SANDBOX_ESCALATION_INVALID_ARGUMENT' } }), true);
-
-    // 2. Lagged first step after onExitNativePlan + /status poll keeps phase='execute' & role='executor'
+  // 10. Subagent: explicit routes stay verbatim and hands-off paths leave the child alone, planner configured or not
+  await test('Subagent: explicit routes & hands-off paths with a configured planner', async () => {
     const state = createOrchestratorState();
     const rules = makeRules({
+      plannerProvider: 'zai-coding-cn',
+      plannerModel: 'glm-5.4',
+      plannerReasoningEffort: 'auto-max',
+      executorProvider: 'tx',
+      executorModel: 'deepseek-v4.1-flash',
+      executorReasoningEffort: 'max',
+    });
+    const resolveModelInfo = async () => ({
+      inputModalities: ['text'],
+      context: { contextWindow: 128_000 },
+      reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
+    });
+    // The parent executes on the executor; `dsh-subagent` seeds a child's options from `parent.model.current()`.
+    const parentAgent = makeDsh02Agent('parent-1', { provider: 'tx', model: 'deepseek-v4.1-flash', reasoningEffort: 'max' });
+    const getLiveAgent = (id) => (id === 'parent-1' ? parentAgent : undefined);
+    const router = createRouter({ state, getRules: () => rules, resolveModelInfo, getLiveAgent });
+    state.getOrCreateSession('parent-1');
+    await router.warmConfiguredModels(rules, []);
+
+    const child = (id, overrides = {}) => makeDsh02Agent(id, {
+      origin: 'subagent',
+      parentSession: 'parent-1',
+      agentPreset: 'standard',
+      provider: 'tx',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'max',
+      ...overrides,
+    });
+    const route = (agent) => {
+      const cur = agent.model.current();
+      return `${cur.provider}/${cur.model}${cur.reasoningEffort ? `@${cur.reasoningEffort}` : ''}`;
+    };
+
+    // Inherited route: still routed to the executor tier.
+    const inherited = child('c-inherited');
+    assert.equal((await router.routeSubagentCreated({ agent: inherited })).role, 'executor');
+    assert.equal(route(inherited), 'tx/deepseek-v4.1-flash@max');
+
+    // Explicit picks are kept verbatim: neither swapped for the planner nor dropped to the executor.
+    const cheap = child('c-cheap', { provider: 'zai-coding-cn', model: 'glm-5.3-flash', reasoningEffort: 'low' });
+    assert.equal((await router.routeSubagentCreated({ agent: cheap })).reason, 'subagent:preserve-explicit-model');
+    assert.equal(route(cheap), 'zai-coding-cn/glm-5.3-flash@low');
+
+    const strongPick = child('c-strong', { provider: 'zai-coding-cn', model: 'glm-5.4', reasoningEffort: 'low' });
+    await router.routeSubagentCreated({ agent: strongPick });
+    assert.equal(route(strongPick), 'zai-coding-cn/glm-5.4@low');
+
+    const effortOnly = child('c-effort', { reasoningEffort: 'low' });
+    await router.routeSubagentCreated({ agent: effortOnly });
+    assert.equal(route(effortOnly), 'tx/deepseek-v4.1-flash@low');
+
+    // Hands-off: subagent routing switched off, or the child session locked.
+    const offRouter = createRouter({
+      state: createOrchestratorState(),
+      getRules: () => ({ ...rules, routeSubagents: false }),
+      resolveModelInfo,
+      getLiveAgent,
+    });
+    const untouched = child('c-off');
+    assert.equal((await offRouter.routeSubagentCreated({ agent: untouched })).reason, 'subagent:routing-disabled');
+    assert.equal(route(untouched), 'tx/deepseek-v4.1-flash@max');
+
+    const locked = child('c-locked');
+    state.getOrCreateSession('c-locked', { origin: 'subagent', parentSession: 'parent-1', agentPreset: 'standard' });
+    state.setSessionLock('c-locked', true);
+    assert.equal((await router.routeSubagentCreated({ agent: locked })).reason, 'bypass:session-locked');
+    assert.equal(route(locked), 'tx/deepseek-v4.1-flash@max');
+  });
+
+  // 11. Host index.js: an attachments-only human prompt opens a turn; a queued (pending) plan selection is ignored until committed
+  await test('Host: attachments-only turn resets counters; plan mode follows the committed state only', async () => {
+    const prevEnv = process.env.DSH_ORCHESTRATOR_STATE_FILE;
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-host-'));
+    process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpDir, 'state.json');
+    try {
+      const rules = makeRules({ adviseEnabled: true });
+      const { apply } = await import('../index.js');
+      const modelInfo = {
+        inputModalities: ['text'],
+        context: { contextWindow: 128_000 },
+        reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
+      };
+      const agent = makeDsh02Agent('u1', { provider: 'tx', model: 'kimi-k3.1-pro' });
+      delete agent.ctx;
+      let planState = { active: false };
+      const listeners = new Map();
+      const routes = new Map();
+      const mockCtx = {
+        fiber: { entry: { options: { id: 'orchestrator' } } },
+        logger: { info() {}, warn() {}, error() {} },
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+          return () => {};
+        },
+        inject(deps, fn) {
+          if (deps.includes('llm')) fn();
+          if (deps.includes('tools')) {
+            fn({
+              tools: { register: () => () => {} },
+              systemPrompt: { section: () => () => {} },
+              on: (ev, handler) => {
+                if (!listeners.has(ev)) listeners.set(ev, []);
+                listeners.get(ev).push(handler);
+                return () => {};
+              },
+              effect: (eff) => eff(),
+            });
+          }
+          if (deps.includes('webServer')) {
+            fn({ webServer: { register: (spec) => { routes.set(spec.path, spec.handler); return () => routes.delete(spec.path); } }, effect: (eff) => eff() });
+          }
+        },
+        get(key) {
+          if (key === 'agents') return { list: () => [agent], get: (id) => (id === agent.id ? agent : undefined) };
+          if (key === 'planMode') return { get: () => ({ ...planState }), set: () => 'noop' };
+          if (key === 'llm') {
+            return { resolveModelInfo: async () => modelInfo };
+          }
+          return undefined;
+        },
+        effect(eff) { eff(); },
+      };
+      apply(mockCtx, rules);
+      await flushMicrotasks();
+
+      const session = () => new Promise((resolveCall, rejectCall) => {
+        const req = new EventEmitter();
+        req.method = 'GET';
+        req.url = `/orchestrator/status?sessionId=${agent.id}`;
+        const res = { writeHead() {}, end(data) { try { resolveCall(JSON.parse(data).session); } catch (error) { rejectCall(error); } } };
+        Promise.resolve(routes.get('/orchestrator/status')(req, res)).catch(rejectCall);
+      });
+      const claim = async (message, turn) => {
+        for (const fn of listeners.get('agent/inbox/claimed') || []) await fn({ agent, message, turn });
+        await flushMicrotasks();
+      };
+      const stepEnd = async () => {
+        for (const fn of listeners.get('session/event') || []) fn(agent.session, { type: 'step/end', data: { turn: 9, step: 1 } });
+        await flushMicrotasks();
+      };
+      let n = 0;
+      const prompt = (kind, content) => ({ id: `m${++n}`, role: 'user', source: { kind }, content });
+
+      await claim(prompt('user', [{ type: 'text', text: 'fix the login bug' }]), 1);
+      for (let i = 0; i < 2; i += 1) {
+        for (const fn of listeners.get('tools/post-execute') || []) {
+          await fn({ name: 'bash', agent }, { isError: true, error: { message: 'boom' } }, async () => ({ kind: 'accept' }));
+        }
+      }
+      assert.equal((await session()).consecutiveToolErrors, 2);
+
+      // The next human turn carries only a screenshot: still a turn.
+      await claim(prompt('user', [{ type: 'image', attachment: { name: 'shot.png' } }]), 2);
+      const afterImage = await session();
+      assert.equal(afterImage.consecutiveToolErrors, 0);
+
+      // A runtime notice (here: a subagent settling) is not a human turn.
+      for (let i = 0; i < 2; i += 1) {
+        for (const fn of listeners.get('tools/post-execute') || []) {
+          await fn({ name: 'bash', agent }, { isError: true, error: { message: 'boom' } }, async () => ({ kind: 'accept' }));
+        }
+      }
+      await claim(prompt('subagent-settled', [{ type: 'text', text: 'agent-1 finished' }]), 3);
+      assert.equal((await session()).consecutiveToolErrors, 2, 'a non-human message does not open a turn');
+
+      // The user queued plan mode while no step could commit it: DSH reports it as `pending` only.
+      planState = { active: false, pending: true };
+      await stepEnd();
+      assert.equal((await session()).nativePlanActive, false, 'a queued selection is not asserted as plan mode');
+      assert.equal(agent.model.current().model, 'flash', 'and does not switch the model');
+
+      // Once DSH logs the selection, the plugin follows.
+      planState = { active: true };
+      await stepEnd();
+      assert.equal((await session()).nativePlanActive, true);
+      assert.equal(agent.model.current().model, 'kimi-k3.1-pro');
+    } finally {
+      if (prevEnv === undefined) delete process.env.DSH_ORCHESTRATOR_STATE_FILE;
+      else process.env.DSH_ORCHESTRATOR_STATE_FILE = prevEnv;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // 14. Persistence: an async write already in flight must not overwrite a newer flushSync
+  await test('Persistence: in-flight async write never overwrites a newer synchronous flush', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-persist-race-'));
+    const filePath = join(tmpDir, 'state.json');
+    try {
+      const persistence = createStatePersistence({ filePath, debounceMs: 0, logger: { warn: (message) => assert.fail(message) } });
+      // The first timer starts the async write (it snapshots v1, then awaits I/O); the second, due in
+      // the same timers phase, flushes v2 synchronously while that write is still in flight.
+      persistence.scheduleSave(() => ({ schemaVersion: 4, savedAt: 1, activeMainSessionId: 'v1' }));
+      await new Promise((resolve) => setTimeout(() => {
+        persistence.flushSync(() => ({ schemaVersion: 4, savedAt: 2, activeMainSessionId: 'v2' }));
+        resolve();
+      }, 0));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(JSON.parse(readFileSync(filePath, 'utf8')).activeMainSessionId, 'v2', 'the newer synchronous flush wins');
+      assert.deepEqual(readdirSync(tmpDir), ['state.json'], 'the stale temp file is removed');
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // 15. DSH 0.2.x subagent capability probing (scope + toolSet) & Dock honest unavailability indicator
+  await test('Subagent availability: injected tools(name, scope, toolSet) probing, status field & Dock indicator', async () => {
+    const state = createOrchestratorState();
+    const rules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
       executorProvider: 'fast',
       executorModel: 'flash',
-      executorReasoningEffort: 'high',
-      executorFallbacks: ['backup/mini@low'],
     });
+    const session = state.getOrCreateSession('sess-ts', { origin: 'user' });
+    session.baselineTarget = { provider: 'strong', model: 'opus' };
+    session.phase = 'execute';
+
+    const getCalls = [];
+    const customScope = { id: 'scope-obj' };
+    const toolSetWithSubagent = {
+      hasSubagent: true,
+    };
+    const toolSetWithoutSubagent = {
+      hasSubagent: false,
+    };
+    const hostTools = {
+      get(name, scope, toolSet) {
+        getCalls.push({ name, scope, toolSet });
+        if (name !== 'subagent') return undefined;
+        if (toolSet && !toolSet.hasSubagent) return undefined;
+        return {
+          name: 'subagent',
+          parameters: {
+            properties: {
+              provider: { type: 'string' },
+              model: { type: 'string' },
+            },
+          },
+        };
+      },
+    };
+
+    const advise = createAdviseController({
+      state,
+      getRules: () => rules,
+      getTools: () => hostTools,
+      getSubagentAllowedRoutes: allowAllRoutes,
+    });
+
+    // Agent without agent.ctx.tools still probes via injected hostTools using asmCtx.scope & asmCtx.toolSet.
+    const bareAgent = { id: 'sess-ts', session: { header: { origin: 'user' } } };
+    const section = advise.renderSection(bareAgent, {
+      agent: bareAgent,
+      scope: customScope,
+      toolSet: toolSetWithSubagent,
+    });
+    assert.match(section, /\[Orchestrator · Senior Advisor Escalation\]/);
+    assert.match(section, /provider: "strong"/);
+    assert.equal(getCalls[0].scope, customScope, 'passes asmCtx.scope to tools.get');
+    assert.equal(getCalls[0].toolSet, toolSetWithSubagent, 'passes asmCtx.toolSet to tools.get');
+
+    // Negative: when toolSet hides subagent, renderSection returns empty string.
+    const hidden = advise.renderSection(bareAgent, {
+      agent: bareAgent,
+      scope: customScope,
+      toolSet: toolSetWithoutSubagent,
+    });
+    assert.equal(hidden, '', 'hides advisor guidance when toolSet excludes subagent');
+
+    // Routes expose session.subagentAvailable = false / true, and omit when null (unloaded session).
+    const registered = new Map();
+    let availValue = false;
+    const disposeRoutes = mountOrchestratorRoutes(
+      { register: (r) => { registered.set(r.path, r.handler); return () => registered.delete(r.path); } },
+      {
+        state,
+        getRules: () => rules,
+        getLlm: () => null,
+        getLiveAgent: () => bareAgent,
+        getSubagentAvailable: () => availValue,
+      },
+    );
+    const callStatus = async () => {
+      let body = '';
+      await registered.get('/orchestrator/status')(
+        { method: 'GET', url: '/orchestrator/status?sessionId=sess-ts' },
+        { writeHead() {}, end(s) { body = s; } },
+      );
+      return JSON.parse(body);
+    };
+
+    assert.equal((await callStatus()).session.subagentAvailable, false);
+    availValue = true;
+    assert.equal((await callStatus()).session.subagentAvailable, true);
+    availValue = null;
+    assert.equal('subagentAvailable' in (await callStatus()).session, false);
+    disposeRoutes();
+
+    // Client Dock renders degraded muted state when adviseEnabled=true & subagentAvailable=false.
+    const src = readFileSync(resolve(PLUGIN_ROOT, 'client.js'), 'utf8');
+    let loaded = null;
+    const mockReact = {
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useState: (init) => [init, () => {}],
+      useEffect: () => {},
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+    const renderTree = (node) => {
+      if (node === null || node === undefined || typeof node !== 'object') return node;
+      if (Array.isArray(node)) return node.map(renderTree);
+      if (typeof node.type === 'function') return renderTree(node.type(node.props || {}));
+      return {
+        ...node,
+        props: node.props?.children ? { ...node.props, children: renderTree(node.props.children) } : node.props,
+        children: Array.isArray(node.children) ? renderTree(node.children) : node.children,
+      };
+    };
+    const findNodes = (node, pred, acc = []) => {
+      if (!node || typeof node !== 'object') return acc;
+      if (Array.isArray(node)) {
+        for (const item of node) findNodes(item, pred, acc);
+        return acc;
+      }
+      if (pred(node)) acc.push(node);
+      if (node.props?.children) findNodes(node.props.children, pred, acc);
+      if (Array.isArray(node.children)) findNodes(node.children, pred, acc);
+      return acc;
+    };
+
+    const renderDockWithSession = async (sessionPayload) => {
+      loaded = null;
+      const slots = [];
+      let capturedListener = null;
+      const sandbox = {
+        document: {
+          querySelector: () => null,
+          createElement: () => ({ dataset: {}, textContent: '' }),
+          head: { appendChild: () => {} },
+          visibilityState: 'visible',
+        },
+        fetch: async () => ({
+          ok: true,
+          json: async () => ({
+            enabled: true,
+            configured: true,
+            activeSessionId: 'sess-dock',
+            rules: { adviseEnabled: true },
+            session: sessionPayload,
+            traces: [],
+            availableModels: [],
+          }),
+        }),
+        window: {
+          __ModuleLoader__: { load(entry) { loaded = entry; } },
+          setInterval: () => 1,
+          clearInterval: () => {},
+          location: { href: 'http://localhost/' },
+        },
+        URL,
+        console,
+      };
+      vm.runInNewContext(src, sandbox, { filename: 'client.js' });
+      const plugin = loaded.factory((id) => {
+        if (id === 'react') return mockReact;
+        throw new Error(`unexpected require: ${id}`);
+      });
+      plugin.apply({
+        slots: {
+          inject: (_n, fn) => fn(),
+          register: (meta, render) => { slots.push({ meta, render }); return () => {}; },
+        },
+        get: (key) => {
+          if (key === 'locale') return { register: () => () => {}, getLocale: () => ({ id: 'zh-CN' }) };
+          return null;
+        },
+        effect: (fn) => fn(),
+      });
+      const dockSlot = slots[0];
+      const snapRef = { current: undefined };
+      const origUseEffect = mockReact.useEffect;
+      const origUseState = mockReact.useState;
+      mockReact.useEffect = (fn) => { const cleanup = fn(); if (typeof cleanup === 'function') capturedListener = cleanup; };
+      mockReact.useState = (init) => [init, (v) => { snapRef.current = v; }];
+      renderTree(dockSlot.render({ sessionId: 'sess-dock' }));
+      await new Promise((r) => setTimeout(r, 10));
+      mockReact.useEffect = origUseEffect;
+      mockReact.useState = (init) => [snapRef.current !== undefined ? snapRef.current : init, () => {}];
+      const tree = renderTree(dockSlot.render({ sessionId: 'sess-dock' }));
+      mockReact.useState = origUseState;
+      if (capturedListener) capturedListener();
+      return findNodes(tree, (n) => n.type === 'button' && String(n.props?.className || '').includes('orch-mode-btn'))[0];
+    };
+
+    const unavailBtn = await renderDockWithSession({
+      sessionId: 'sess-dock',
+      adviseEnabled: true,
+      subagentAvailable: false,
+      nativePlanActive: false,
+      phase: 'execute',
+      locked: false,
+    });
+    assert.ok(unavailBtn, 'advise button rendered');
+    assert.match(unavailBtn.props.className, /orch-badge-muted/, 'uses muted style when subagent unavailable');
+    assert.doesNotMatch(unavailBtn.props.className, /orch-badge-advisor/, 'does not glow amber when subagent unavailable');
+    assert.equal(unavailBtn.children[0], '○ 顾问(无subagent)');
+
+    const availBtn = await renderDockWithSession({
+      sessionId: 'sess-dock',
+      adviseEnabled: true,
+      subagentAvailable: true,
+      nativePlanActive: false,
+      phase: 'execute',
+      locked: false,
+    });
+    assert.match(availBtn.props.className, /orch-badge-advisor/, 'glows amber when subagent available');
+    assert.equal(availBtn.children[0], '● 顾问');
+
+    const offBtn = await renderDockWithSession({
+      sessionId: 'sess-dock',
+      adviseEnabled: false,
+      subagentAvailable: false,
+      nativePlanActive: false,
+      phase: 'execute',
+      locked: false,
+    });
+    assert.match(offBtn.props.className, /orch-badge-muted/);
+    assert.equal(offBtn.children[0], '○ 顾问', 'shows normal off label when advise is turned off');
+  });
+
+  // 16. DSH 0.2.3 PTC root registry adaptation & preset support guard (standard/ptc/cordis supported, minimal blocked)
+  await test('DSH 0.2.3 PTC root registry & preset guard (standard/ptc/cordis vs minimal)', async () => {
+    const state = createOrchestratorState();
+    const rules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      executorProvider: 'fast',
+      executorModel: 'flash',
+    });
+
+    // 1) PTC root registry (0.2.3+): tools.get('subagent') returns undefined, only tools.get('run_code') exists.
+    const ptcTools = {
+      get(name) {
+        return name === 'run_code' ? { name: 'run_code', parameters: { properties: {} } } : undefined;
+      },
+    };
+    let hasSpawnProvider = true;
+    const subagentsSvc = {
+      getProvider: (name) => (name === 'spawn' && hasSpawnProvider ? { name: 'spawn' } : undefined),
+    };
+    const advisePtc = createAdviseController({
+      state,
+      getRules: () => rules,
+      getTools: () => ptcTools,
+      getSubagents: () => subagentsSvc,
+      getSubagentAllowedRoutes: allowAllRoutes,
+    });
+
+    const ptcSess = state.getOrCreateSession('sess-ptc', { origin: 'user', agentPreset: 'ptc' });
+    ptcSess.baselineTarget = { provider: 'strong', model: 'opus' };
+    ptcSess.phase = 'execute';
+    const ptcAgent = { id: 'sess-ptc', session: { header: { origin: 'user', agentPreset: 'ptc' } } };
+
+    const ptcSection = advisePtc.renderSection(ptcAgent, { agent: ptcAgent, scope: ptcAgent });
+    assert.match(ptcSection, /\[Orchestrator · Senior Advisor Escalation\]/);
+    assert.match(ptcSection, /via `run_code`/);
+    assert.match(ptcSection, /provider: "strong"/);
+
+    // Negative: run_code visible but spawn provider absent -> no advisor guidance.
+    hasSpawnProvider = false;
+    assert.equal(advisePtc.renderSection(ptcAgent, { agent: ptcAgent, scope: ptcAgent }), '');
+    hasSpawnProvider = true;
+
+    // 2) Preset guard: minimal is bypassed & keeps baseline; cordis/standard/ptc are supported.
     const router = createRouter({
       state,
       getRules: () => rules,
-      resolveModelInfo: async () => ({
-        inputModalities: ['text'],
-        context: { contextWindow: 128_000 },
-        reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+      resolveModelInfo: async () => null,
+    });
+
+    const makeMockAgent = (id, preset) => {
+      let current = { provider: 'strong', model: 'opus' };
+      const selects = [];
+      return {
+        id,
+        selects,
+        session: { header: { origin: 'user', agentPreset: preset }, events: [] },
+        model: {
+          current: () => ({ ...current }),
+          select: (sel) => { current = { ...sel }; selects.push(sel); },
+        },
+      };
+    };
+
+    const minimalAgent = makeMockAgent('sess-min', 'minimal');
+    const minRes = router.reconcileMainAgent({ agent: minimalAgent, nativePlanActive: false, reason: 'created:execute' });
+    assert.equal(minRes.action, 'bypass');
+    assert.equal(minRes.reason, 'bypass:unsupported-preset');
+    assert.equal(minimalAgent.model.current().model, 'opus', 'minimal keeps baseline model');
+    assert.equal(minimalAgent.selects.length, 0, 'minimal never switches to Executor');
+    assert.equal(advisePtc.renderSection(minimalAgent, { agent: minimalAgent, scope: minimalAgent }), '', 'minimal never injects advisor guidance');
+    assert.equal(state.getStatusSnapshot('sess-min', rules).session.presetSupported, false);
+
+    const cordisAgent = makeMockAgent('sess-cordis', 'cordis');
+    const cordisRes = router.reconcileMainAgent({ agent: cordisAgent, nativePlanActive: false, reason: 'created:execute' });
+    assert.equal(cordisRes.role, 'executor', 'cordis preset is supported and switches to Executor');
+    assert.equal(cordisAgent.model.current().model, 'flash');
+    assert.equal(state.getStatusSnapshot('sess-cordis', rules).session.presetSupported, true);
+
+    // 3) Dynamic preset switch: minimal -> ptc activates Executor; ptc -> minimal restores baseline.
+    state.setSessionPreset('sess-min', 'ptc');
+    minimalAgent.session.events.push({ type: 'agent-preset/selected', data: { agentPreset: 'ptc' } });
+    const switchedToPtc = router.reconcileMainAgent({ agent: minimalAgent, nativePlanActive: false, reason: 'preset:selected' });
+    assert.equal(switchedToPtc.role, 'executor');
+    assert.equal(minimalAgent.model.current().model, 'flash');
+
+    state.setSessionPreset('sess-min', 'minimal');
+    minimalAgent.session.events.push({ type: 'agent-preset/selected', data: { agentPreset: 'minimal' } });
+    const backToMin = router.reconcileMainAgent({ agent: minimalAgent, nativePlanActive: false, reason: 'preset:selected' });
+    assert.equal(backToMin.reason, 'bypass:unsupported-preset');
+    assert.equal(minimalAgent.model.current().model, 'opus', 'switching back to minimal restores baseline');
+
+    // 4) Dock UI hides Plan/Advise controls and shows unsupported badge when presetSupported === false.
+    const src = readFileSync(resolve(PLUGIN_ROOT, 'client.js'), 'utf8');
+    let loaded = null;
+    const mockReact = {
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useState: (init) => [init, () => {}],
+      useEffect: () => {},
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+    const renderTree = (node) => {
+      if (node === null || node === undefined || typeof node !== 'object') return node;
+      if (Array.isArray(node)) return node.map(renderTree);
+      if (typeof node.type === 'function') return renderTree(node.type(node.props || {}));
+      return {
+        ...node,
+        props: node.props?.children ? { ...node.props, children: renderTree(node.props.children) } : node.props,
+        children: Array.isArray(node.children) ? renderTree(node.children) : node.children,
+      };
+    };
+    const findNodes = (node, pred, acc = []) => {
+      if (!node || typeof node !== 'object') return acc;
+      if (Array.isArray(node)) {
+        for (const item of node) findNodes(item, pred, acc);
+        return acc;
+      }
+      if (pred(node)) acc.push(node);
+      if (node.props?.children) findNodes(node.props.children, pred, acc);
+      if (Array.isArray(node.children)) findNodes(node.children, pred, acc);
+      return acc;
+    };
+    const sandbox = {
+      document: { querySelector: () => null, createElement: () => ({ dataset: {}, textContent: '' }), head: { appendChild: () => {} }, visibilityState: 'visible' },
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          enabled: true,
+          configured: true,
+          activeSessionId: 'sess-min',
+          rules: { adviseEnabled: true },
+          session: { sessionId: 'sess-min', agentPreset: 'minimal', presetSupported: false, adviseEnabled: true, phase: 'idle', locked: false },
+          traces: [],
+          availableModels: [],
+        }),
       }),
+      window: { __ModuleLoader__: { load(entry) { loaded = entry; } }, setInterval: () => 1, clearInterval: () => {}, location: { href: 'http://localhost/' } },
+      URL,
+      console,
+    };
+    vm.runInNewContext(src, sandbox, { filename: 'client.js' });
+    const plugin = loaded.factory((id) => { if (id === 'react') return mockReact; throw new Error(id); });
+    const slots = [];
+    plugin.apply({
+      slots: { inject: (_n, fn) => fn(), register: (meta, render) => { slots.push({ meta, render }); return () => {}; } },
+      get: (k) => (k === 'locale' ? { register: () => () => {}, getLocale: () => ({ id: 'zh-CN' }) } : null),
+      effect: (fn) => fn(),
     });
-    const agent = makeDsh02Agent('s-lag', { provider: 'tx', model: 'kimi-k3.1-pro' });
-    await router.warmConfiguredModels(rules, [agent]);
-    router.onNewUserTurnSync({ agent, nativePlanActive: false });
-    router.onEnterNativePlan({ agent });
-    router.onExitNativePlan({ agent, reason: 'native-plan:approved' });
-    assert.equal(state.getSession('s-lag').phase, 'execute');
-    assert.equal(state.getSession('s-lag').activeTarget.role, 'executor');
+    const snapRef = { current: undefined };
+    let cleanup = null;
+    mockReact.useEffect = (fn) => { const c = fn(); if (typeof c === 'function') cleanup = c; };
+    mockReact.useState = (init) => [init, (v) => { snapRef.current = v; }];
+    renderTree(slots[0].render({ sessionId: 'sess-min' }));
+    await new Promise((r) => setTimeout(r, 10));
+    mockReact.useEffect = () => {};
+    mockReact.useState = (init) => [snapRef.current !== undefined ? snapRef.current : init, () => {}];
+    const tree = renderTree(slots[0].render({ sessionId: 'sess-min' }));
+    if (cleanup) cleanup();
+    assert.equal(findNodes(tree, (n) => n.type === 'button').length, 0, 'no interactive buttons on unsupported preset');
+    const badge = findNodes(tree, (n) => n.type === 'span' && String(n.props?.className || '').includes('orch-badge-muted'))[0];
+    assert.equal(badge.children[0], '当前模式不支持编排');
+  });
 
-    // Simulate lagged step whose baseConfig was captured as Planner before microtask switched model
-    await router.decideRequest({
-      agent,
-      turn: 1,
-      step: 2,
-      baseConfig: { provider: 'tx', model: 'kimi-k3.1-pro', reasoningEffort: 'high' },
+  await test('Review fixes regression: error shape, tool isolation, plan/mode dedupe, baseline persist, advisor trace & client pair reset', async () => {
+    // 1. onPostExecute preserves outer error.name/error.code even when error.info is a plain payload object
+    const rules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      executorProvider: 'zai',
+      executorModel: 'glm-5.4',
     });
-    assert.equal(state.getSession('s-lag').phase, 'execute');
-    assert.equal(state.getSession('s-lag').activeTarget.role, 'executor');
-    assert.equal(state.getSession('s-lag').activeTarget.model, 'flash');
-    assert.equal(state.getSession('s-lag').executeSteps, 0);
-
-    // Manual model switch during execute + status snapshot does NOT repair back to idle
-    await router.decideRequest({
-      agent,
-      turn: 1,
-      step: 3,
-      baseConfig: { provider: 'custom', model: 'manual-model' },
-    });
-    assert.equal(state.getSession('s-lag').phase, 'execute');
-
-    // 3. UNSUPPORTED_REASONING_EFFORT retries on SAME model without reasoningEffort & does NOT open circuit
-    const effAgent = makeDsh02Agent('s-eff', { provider: 'tx', model: 'kimi-k3.1-pro' });
-    router.onNewUserTurnSync({ agent: effAgent, nativePlanActive: false });
-    router.onExitNativePlan({ agent: effAgent, reason: 'native-plan:approved' });
-    assert.equal(effAgent.model.current().model, 'flash');
-    assert.equal(effAgent.model.current().reasoningEffort, 'high');
-    router.decideErrorRecovery({
-      agent: effAgent,
-      turn: 1,
-      step: 2,
-      failure: { code: 'UNSUPPORTED_REASONING_EFFORT' },
-    });
-    assert.equal(effAgent.model.current().provider, 'fast');
-    assert.equal(effAgent.model.current().model, 'flash');
-    assert.equal(effAgent.model.current().reasoningEffort, undefined);
-    assert.equal(state.health.peekState('fast/flash'), 'closed');
-    assert.equal(effAgent.followups.length, 1);
-
-    // 4. Idempotent second onExitNativePlan does not re-scan/skip a half-open probe onto fallback
-    const idemState = createOrchestratorState();
-    const idemRouter = createRouter({
-      state: idemState,
+    const st = createOrchestratorState();
+    const s = st.getOrCreateSession('sess-err-shape');
+    s.baselineTarget = { provider: 'anthropic', model: 'claude-opus-4-6' };
+    s.phase = 'execute';
+    const toolsMap = new Map([
+      ['subagent', { parameters: { properties: {} } }],
+      ['subagent_fork', { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }],
+    ]);
+    const ctrl = createAdviseController({
+      state: st,
       getRules: () => rules,
-      resolveModelInfo: async () => ({
-        inputModalities: ['text'],
-        context: { contextWindow: 128_000 },
-        reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
-      }),
+      getTools: () => ({ get: (name) => toolsMap.get(name) }),
+      getSubagentAllowedRoutes: allowAllRoutes,
     });
-    const idemAgent = makeDsh02Agent('s-idem', { provider: 'tx', model: 'kimi-k3.1-pro' });
-    await idemRouter.warmConfiguredModels(rules, [idemAgent]);
-    idemState.health.recordFailure('fast/flash', 'SERVER', 1000);
-    idemState.health.recordFailure('fast/flash', 'SERVER', 2000);
-    const probeNow = 2000 + 60_001;
-    idemRouter.onNewUserTurnSync({ agent: idemAgent, nativePlanActive: true, now: probeNow });
-    const firstExit = idemRouter.onExitNativePlan({ agent: idemAgent, reason: 'step-end', now: probeNow });
-    assert.equal(firstExit.target.model, 'flash');
-    const secondExit = idemRouter.onExitNativePlan({ agent: idemAgent, reason: 'plan-mode', now: probeNow + 10 });
-    assert.equal(secondExit, null);
-    assert.equal(idemAgent.model.current().model, 'flash');
+    const agent = { id: 'sess-err-shape', session: { header: {} } };
+
+    // Tool isolation: must pick subagent_fork with its own capability rather than attributing provider/model to subagent
+    const cap = ctrl.readSubagentCapability(agent);
+    assert.deepEqual(cap, {
+      tool: 'subagent_fork',
+      supportsExplicitModel: true,
+      viaPtc: false,
+    });
+
+    // Outer ApprovalError with plain info object must NOT increment consecutiveToolErrors
+    const humanRes = await ctrl.onPostExecute(
+      { agent, name: 'bash' },
+      { isError: true, error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED', info: { detail: 'clicked deny' } } },
+      async () => ({ kind: 'accept' }),
+    );
+    assert.equal(st.getSession('sess-err-shape').consecutiveToolErrors, 0);
+    assert.equal(humanRes.additionalContexts, undefined);
+
+    // Negative: real tool error with plain info object still increments and nudges on 2nd consecutive failure
+    await ctrl.onPostExecute(
+      { agent, name: 'bash' },
+      { isError: true, error: { name: 'ToolError', code: 'ENOENT', info: { detail: 'missing' } } },
+      async () => ({ kind: 'accept' }),
+    );
+    const secondErr = await ctrl.onPostExecute(
+      { agent, name: 'bash' },
+      { isError: true, error: { name: 'ToolError', code: 'ENOENT', info: { detail: 'still missing' } } },
+      async () => ({ kind: 'accept' }),
+    );
+    assert.equal(st.getSession('sess-err-shape').consecutiveToolErrors, 2);
+    assert.equal(secondErr.additionalContexts?.length, 1);
+    assert.ok(secondErr.additionalContexts[0].content[0].text.includes('subagent_fork'));
+
+    // 2. Advisor subagent rejected by capability guard records bypass trace & disabled uses bypass:disabled
+    let persistedCount = 0;
+    const st2 = createOrchestratorState({ onChange: () => { persistedCount += 1; } });
+    const router2 = createRouter({
+      state: st2,
+      getRules: () => resolveEffectiveRules({
+        enabled: true,
+        plannerProvider: 'text-only-strong',
+        plannerModel: 'strong-1',
+        executorProvider: 'zai',
+        executorModel: 'glm-5.4',
+        routeSubagents: true,
+      }),
+      resolveModelInfo: async (provider) => (
+        provider === 'text-only-strong'
+          ? { inputModalities: ['text'], context: { contextWindow: 128000 } }
+          : { inputModalities: ['text', 'image'], context: { contextWindow: 128000 } }
+      ),
+    });
+    const parentSess = st2.getOrCreateSession('main-1');
+    parentSess.baselineTarget = { provider: 'zai', model: 'glm-5.4' };
+    parentSess.activeTarget = { provider: 'zai', model: 'glm-5.4', role: 'executor' };
+    const subAgent = {
+      id: 'sub-adv-img',
+      options: { provider: 'zai', model: 'glm-5.4', agentPreset: 'code-reviewer' },
+      session: {
+        header: { origin: 'subagent', parentSession: 'main-1', agentPreset: 'code-reviewer' },
+        deriveMessages: () => [{ role: 'user', content: [{ type: 'image', url: 'x' }] }],
+      },
+      model: {
+        current: () => ({ provider: 'zai', model: 'glm-5.4' }),
+        select: () => {},
+      },
+    };
+    // Subagent inheriting parent route is observed without mutating its model
+    const advOutcome = await router2.routeSubagentCreated({ agent: subAgent });
+    assert.equal(advOutcome?.action, 'bypass');
+    assert.equal(advOutcome?.reason, 'subagent:inherit-parent');
+    assert.equal(st2.getStatusSnapshot('main-1', resolveEffectiveRules({})).traces[0]?.reason, 'subagent:inherit-parent');
+
+    // setBaselineTarget notifies persistence
+    const beforeNotify = persistedCount;
+    st2.setBaselineTarget('main-1', { provider: 'anthropic', model: 'claude-opus-4-6' });
+    assert.equal(persistedCount, beforeNotify + 1);
+    assert.equal(st2.getSession('main-1').baselineTarget.model, 'claude-opus-4-6');
+
+    // disabled reconcileMainAgent uses canonical 'bypass:disabled' reason
+    const disabledRouter = createRouter({
+      state: st2,
+      getRules: () => resolveEffectiveRules({ enabled: false }),
+      resolveModelInfo: async () => null,
+    });
+    const disabledOut = disabledRouter.reconcileMainAgent({
+      agent: { id: 'main-1', session: { header: {} }, model: { current: () => ({ provider: 'anthropic', model: 'claude-opus-4-6' }), select: () => {} } },
+    });
+    assert.equal(disabledOut?.reason, 'bypass:disabled');
+
+    // 3. client.js: Settings model reset clears both provider and model
+    const src = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+    let loaded = null;
+    const mockReact = {
+      createElement: (type, props, ...children) => ({
+        type,
+        props: props || {},
+        children: children.flat().filter((c) => c !== null && c !== undefined && c !== false),
+      }),
+      useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+      useEffect: () => {},
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+    const resetCalls = [];
+    const scope = {
+      subscribe: () => () => {},
+      getSnapshot: () => ({
+        status: 'ready',
+        writable: true,
+        value: { enabled: true, executorProvider: 'zai', executorModel: 'glm-5.4' },
+        base: { enabled: true, executorProvider: '', executorModel: '' },
+        user: { executorProvider: 'zai', executorModel: 'glm-5.4' },
+      }),
+      mutate: async (ops) => {
+        resetCalls.push(...ops);
+        return true;
+      },
+    };
+    const sandbox = {
+      fetch: async () => ({ ok: true, json: async () => ({ enabled: true, availableModels: [], traces: [] }) }),
+      window: { __ModuleLoader__: { load(entry) { loaded = entry; } }, setInterval: () => 1, clearInterval: () => {}, location: { href: 'http://localhost/' } },
+      URL,
+      console,
+    };
+    vm.runInNewContext(src, sandbox, { filename: 'client.js' });
+    const plugin = loaded.factory((id) => { if (id === 'react') return mockReact; throw new Error(id); });
+    let settingsRender = null;
+    plugin.apply({
+      slots: {
+        inject: (_n, fn) => fn(),
+        register: (meta, render) => {
+          if (meta.id === 'orchestrator') settingsRender = render;
+          return () => {};
+        },
+      },
+      get: (k) => {
+        if (k === 'locale') return { register: () => () => {}, getLocale: () => ({ id: 'zh-CN' }) };
+        if (k === 'configForms') return { get: () => scope, whileServed: (_ns, fn) => fn() };
+        return null;
+      },
+      effect: (fn) => fn(),
+    });
+    const renderTree = (node) => {
+      if (!node || typeof node !== 'object') return node;
+      if (typeof node.type === 'function') {
+        const mergedProps = node.children?.length ? { ...(node.props || {}), children: node.children } : (node.props || {});
+        return renderTree(node.type(mergedProps));
+      }
+      return { ...node, children: (node.children || []).map(renderTree) };
+    };
+    const findNodes = (node, pred, out = []) => {
+      if (!node || typeof node !== 'object') return out;
+      if (pred(node)) out.push(node);
+      for (const c of node.children || []) findNodes(c, pred, out);
+      return out;
+    };
+    const settingsTree = renderTree(settingsRender());
+    const resetBtns = findNodes(settingsTree, (n) => n.type === 'button' && n.children[0] === '恢复默认');
+    assert.equal(resetBtns.length, 1, 'executor pair shows a single reset link');
+    resetBtns[0].props.onClick();
+    const afterResetTree = renderTree(settingsRender());
+    const formNode = findNodes(afterResetTree, (n) => n.type === 'form')[0];
+    await formNode.props.onSubmit({ preventDefault() {} });
+    const unsetFields = resetCalls.filter((op) => op.op === 'unset').map((op) => op.path[0]).sort();
+    assert.deepEqual(unsetFields, ['executorModel', 'executorProvider'], 'reset clears both provider and model');
+  });
+
+  // 16. Host: per-Session allowlist, status field, preset tracking & baseline role
+  await test('Host: per-Session allowlist, status field, preset tracking & baseline role', async () => {
+    const { apply } = await import('../index.js');
+
+    const buildHost = (config, agents) => {
+      const listeners = new Map();
+      const routes = new Map();
+      const sections = [];
+      const disposers = [];
+      const liveAgents = new Map(agents.map((agent) => [agent.id, agent]));
+      let planModeActive = false;
+
+      const ctx = {
+        fiber: { entry: { options: { id: 'orchestrator' } } },
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+          return () => {};
+        },
+        inject(deps, fn) {
+          if (deps.includes('llm')) fn();
+          if (deps.includes('tools')) {
+            fn({
+              tools: { register: () => () => {} },
+              systemPrompt: { section: (sec) => { sections.push(sec); return () => {}; } },
+              on: (ev, handler) => {
+                if (!listeners.has(ev)) listeners.set(ev, []);
+                listeners.get(ev).push(handler);
+                return () => {};
+              },
+              effect: (eff) => disposers.push(eff()),
+            });
+          }
+          if (deps.includes('webServer')) {
+            fn({
+              webServer: { register: (spec) => { routes.set(spec.path, spec.handler); return () => routes.delete(spec.path); } },
+              effect: (eff) => disposers.push(eff()),
+            });
+          }
+        },
+        get(key) {
+          if (key === 'agents') return { list: () => [...liveAgents.values()], get: (id) => liveAgents.get(id) };
+          if (key === 'planMode') return { get: () => ({ active: planModeActive }), set: (_a, active) => { planModeActive = Boolean(active); return 'committed'; } };
+          if (key === 'llm') {
+            return {
+              resolveModelInfo: async () => ({
+                inputModalities: ['text'],
+                context: { contextWindow: 128_000 },
+                reasoning: { efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
+              }),
+            };
+          }
+          // No `subagentModelSelection` service: 0.2.2-rc.5 exposes no allowlist accessor at all.
+          return undefined;
+        },
+        effect(eff) { disposers.push(eff()); },
+      };
+
+      apply(ctx, config);
+
+      const emitSessionEvent = (agent, event) => {
+        for (const fn of listeners.get('session/event') || []) fn(agent.session, event);
+      };
+      const emitAgentCreated = async (agent) => {
+        for (const fn of listeners.get('agent/created') || []) await fn({ agent });
+      };
+      const emitInboxClaimed = (agent, message, turn = 1) => {
+        for (const fn of listeners.get('agent/inbox/claimed') || []) fn({ agent, message, turn });
+      };
+      const dispose = () => { for (const d of disposers) if (typeof d === 'function') d(); };
+
+      return { routes, sections, emitSessionEvent, emitAgentCreated, emitInboxClaimed, dispose };
+    };
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-policy-'));
+    const prevEnv = process.env.DSH_ORCHESTRATOR_STATE_FILE;
+    let hostCount = 0;
+    const freshStateFile = () => {
+      hostCount += 1;
+      process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpDir, `state-${hostCount}.json`);
+    };
+
+    const config = () => makeRules({
+      adviseEnabled: true,
+      plannerProvider: 'strong',
+      plannerModel: 'opus',
+      executorProvider: 'fast',
+      executorModel: 'flash',
+      explorerProvider: 'tiny',
+      explorerModel: 'nano',
+    });
+
+    try {
+      // 1. Allowlist present: guidance renders the authorized tiers and status reports enabled.
+      freshStateFile();
+      const allowedAgent = makeDsh02Agent('policy-1', {
+        provider: 'tx',
+        model: 'kimi-k3.1-pro',
+        agentPreset: 'standard',
+        allowedModels: [
+          { provider: 'strong', model: 'opus' },
+          { provider: 'fast', model: 'flash' },
+          { provider: 'tiny', model: 'nano' },
+        ],
+        tools: { subagent: { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } } },
+      });
+      const allowedHost = buildHost(config(), [allowedAgent]);
+      await allowedHost.emitAgentCreated(allowedAgent);
+      const allowedSection = allowedHost.sections[0].text({ agent: allowedAgent });
+      assert.match(allowedSection, /Subagent Model Selection/);
+      assert.match(allowedSection, /model: "opus"/);
+      assert.match(allowedSection, /Senior Advisor Escalation/);
+
+      const allowedStatus = await mockHttpCall(allowedHost.routes, {
+        url: '/orchestrator/status?sessionId=policy-1',
+      });
+      assert.equal(allowedStatus.status, 200);
+      assert.equal(allowedStatus.json.subagentModelSelectionEnabled, true, 'a recorded policy reports enabled');
+      assert.equal(allowedStatus.json.session.subagentAvailable, true, 'advisor available when explicit subagent + Strong allowed');
+      allowedHost.dispose();
+
+      // 2. No policy recorded: DSH limits explicit selection to the parent route, so no cross-model
+      //    guidance may be advertised (this is the regression the fake-service test could not see).
+      freshStateFile();
+      const noPolicyAgent = makeDsh02Agent('policy-2', {
+        provider: 'tx',
+        model: 'kimi-k3.1-pro',
+        agentPreset: 'standard',
+        tools: { subagent: { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } } },
+      });
+      const noPolicyHost = buildHost(config(), [noPolicyAgent]);
+      await noPolicyHost.emitAgentCreated(noPolicyAgent);
+      assert.equal(noPolicyHost.sections[0].text({ agent: noPolicyAgent }), '', 'no policy -> no cross-model subagent guidance');
+      const noPolicyStatus = await mockHttpCall(noPolicyHost.routes, {
+        url: '/orchestrator/status?sessionId=policy-2',
+      });
+      assert.equal(noPolicyStatus.json.subagentModelSelectionEnabled, false, 'no policy reports disabled');
+      assert.equal(noPolicyStatus.json.session.subagentAvailable, false, 'advisor unavailable when Strong is not allowed');
+      noPolicyHost.dispose();
+
+      // 3. Narrow policy: only Explorer is authorized, so the other tiers and the advisor vanish.
+      freshStateFile();
+      const narrowAgent = makeDsh02Agent('policy-3', {
+        provider: 'tx',
+        model: 'kimi-k3.1-pro',
+        agentPreset: 'standard',
+        allowedModels: [{ provider: 'tiny', model: 'nano' }],
+        tools: { subagent: { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } } },
+      });
+      const narrowHost = buildHost(config(), [narrowAgent]);
+      await narrowHost.emitAgentCreated(narrowAgent);
+      const narrowSection = narrowHost.sections[0].text({ agent: narrowAgent });
+      assert.match(narrowSection, /model: "nano"/);
+      assert.doesNotMatch(narrowSection, /model: "opus"/, 'unauthorized Strong tier stays hidden');
+      assert.doesNotMatch(narrowSection, /Senior Advisor Escalation/, 'unauthorized advisor route stays hidden');
+      const narrowStatus = await mockHttpCall(narrowHost.routes, {
+        url: '/orchestrator/status?sessionId=policy-3',
+      });
+      assert.equal(narrowStatus.json.session.subagentAvailable, false, 'advisor unavailable when narrow policy excludes Strong');
+      narrowHost.dispose();
+
+      // 4. Preset tracking: `session.header` freezes the creation preset, so a later
+      //    `agent-preset/selected` must win over it — including across subsequent `agent/inbox/claimed` turns.
+      freshStateFile();
+      const presetAgent = makeDsh02Agent('policy-4', {
+        provider: 'tx',
+        model: 'kimi-k3.1-pro',
+        agentPreset: 'minimal',
+        allowedModels: [
+          { provider: 'strong', model: 'opus' },
+          { provider: 'fast', model: 'flash' },
+        ],
+        tools: { subagent: { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } } },
+      });
+      const presetHost = buildHost(config(), [presetAgent]);
+      presetHost.emitSessionEvent(presetAgent, { type: 'agent-preset/selected', data: { agentPreset: 'standard' } });
+      await flushMicrotasks();
+      await presetHost.emitAgentCreated(presetAgent);
+      assert.match(
+        presetHost.sections[0].text({ agent: presetAgent }),
+        /Subagent Model Selection/,
+        'a preset selected after creation must beat the frozen header',
+      );
+      // Next user turn via `agent/inbox/claimed` must NOT revert the tracked preset back to frozen header `minimal`.
+      presetHost.emitInboxClaimed(presetAgent, { role: 'user', content: [{ type: 'text', text: 'next turn' }] }, 1);
+      assert.equal(presetAgent.model.current().model, 'flash', 'tracked standard preset survives inbox/claimed');
+
+      // Switching the same Session to `minimal` hands control back immediately and survives the next user turn.
+      presetHost.emitSessionEvent(presetAgent, { type: 'agent-preset/selected', data: { agentPreset: 'minimal' } });
+      await flushMicrotasks();
+      assert.equal(presetAgent.model.current().model, 'kimi-k3.1-pro', 'minimal preset restores baseline');
+      presetHost.emitInboxClaimed(presetAgent, { role: 'user', content: [{ type: 'text', text: 'minimal turn' }] }, 2);
+      assert.equal(presetAgent.model.current().model, 'kimi-k3.1-pro', 'minimal preset survives inbox/claimed');
+      assert.equal(presetHost.sections[0].text({ agent: presetAgent }), '', 'minimal preset disables orchestration');
+      presetHost.dispose();
+
+      // 4b. Cold-start preset scan: a Session whose log already switched to `minimal` before the plugin saw it.
+      freshStateFile();
+      const coldPresetAgent = makeDsh02Agent('policy-4b', {
+        provider: 'tx',
+        model: 'kimi-k3.1-pro',
+        agentPreset: 'standard',
+        allowedModels: [{ provider: 'strong', model: 'opus' }],
+        tools: { subagent: { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } } },
+      });
+      coldPresetAgent.session.ownEvents().push({
+        seq: 2,
+        type: 'agent-preset/selected',
+        data: { agentPreset: 'minimal' },
+      });
+      const coldPresetHost = buildHost(config(), [coldPresetAgent]);
+      await coldPresetHost.emitAgentCreated(coldPresetAgent);
+      assert.equal(coldPresetAgent.model.current().model, 'kimi-k3.1-pro', 'cold-start reads minimal preset from session log');
+      assert.equal(coldPresetHost.sections[0].text({ agent: coldPresetAgent }), '', 'cold-start minimal bypasses guidance');
+      coldPresetHost.dispose();
+
+      // 5. Locking restores the baseline route and labels the decision `baseline`, not `planner`.
+      freshStateFile();
+      const lockAgent = makeDsh02Agent('policy-5', {
+        provider: 'zai-coding-cn',
+        model: 'glm-5.4',
+        agentPreset: 'standard',
+        allowedModels: [
+          { provider: 'strong', model: 'opus' },
+          { provider: 'fast', model: 'flash' },
+        ],
+        tools: {},
+      });
+      const lockHost = buildHost(config(), [lockAgent]);
+      await lockHost.emitAgentCreated(lockAgent);
+      assert.equal(lockAgent.model.current().model, 'flash', 'executor takes the turn');
+      const lockRes = await mockHttpCall(lockHost.routes, {
+        method: 'POST',
+        url: '/orchestrator/session-lock',
+        body: { sessionId: 'policy-5', locked: true },
+      });
+      assert.equal(lockRes.status, 200);
+      assert.equal(lockAgent.model.current().model, 'glm-5.4', 'lock restores the baseline route');
+      assert.equal(lockRes.json.session.activeTarget.role, 'baseline', 'baseline is not mislabelled as planner');
+      assert.equal(lockRes.json.session.lastDecisionReason, 'restore-baseline');
+      lockHost.dispose();
+
+      // 6. A policy appended after an early read invalidates the cached "no policy" answer.
+      freshStateFile();
+      const lateEvents = [];
+      const lateAgent = {
+        id: 'policy-6',
+        options: { provider: 'tx', model: 'kimi-k3.1-pro', agentPreset: 'standard' },
+        ctx: {
+          tools: {
+            get: () => ({ parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }),
+          },
+        },
+        model: { current: () => ({ provider: 'tx', model: 'kimi-k3.1-pro' }), select: () => {} },
+        session: {
+          id: 'policy-6',
+          header: { origin: 'user', agentPreset: 'standard' },
+          deriveMessages: () => [],
+          ownEvents: () => lateEvents,
+        },
+      };
+      const lateHost = buildHost(config(), [lateAgent]);
+      await lateHost.emitAgentCreated(lateAgent);
+      const beforePolicy = await mockHttpCall(lateHost.routes, { url: '/orchestrator/status?sessionId=policy-6' });
+      assert.equal(beforePolicy.json.subagentModelSelectionEnabled, false);
+      const latePolicy = {
+        type: 'subagent/model-selection-policy',
+        data: { allowedModels: [{ provider: 'tiny', model: 'nano' }] },
+      };
+      lateEvents.push(latePolicy);
+      lateHost.emitSessionEvent(lateAgent, latePolicy);
+      const afterPolicy = await mockHttpCall(lateHost.routes, { url: '/orchestrator/status?sessionId=policy-6' });
+      assert.equal(afterPolicy.json.subagentModelSelectionEnabled, true, 'a late policy invalidates the cached answer');
+      lateHost.dispose();
+
+      // 7. Real DSH Session: the policy is read from an actual session log, not a fixture object.
+      let real = null;
+      try {
+        const [{ Context }, { SessionStore }] = await Promise.all([
+          import('@deepseek-ai/cordis'),
+          import('@deepseek-ai/dsh-session'),
+        ]);
+        real = { Context, SessionStore };
+      } catch {
+        real = null;
+      }
+
+      if (real) {
+        freshStateFile();
+        const { Context, SessionStore } = real;
+        const sessionCtx = new Context();
+        sessionCtx.logger.warn = () => {};
+        await sessionCtx.plugin(SessionStore);
+        const session = sessionCtx.sessions.create('policy-real');
+        session.append('subagent/model-selection-policy', {
+          allowedModels: [{ provider: 'tiny', model: 'nano' }],
+        });
+        const realAgent = {
+          id: session.id,
+          session,
+          options: { provider: 'tx', model: 'kimi-k3.1-pro', agentPreset: 'standard' },
+          ctx: {
+            tools: {
+              get: (name) => (name === 'subagent'
+                ? { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }
+                : undefined),
+            },
+          },
+          model: {
+            current: () => ({ provider: 'tx', model: 'kimi-k3.1-pro' }),
+            select: () => {},
+          },
+        };
+        const realHost = buildHost(config(), [realAgent]);
+        await realHost.emitAgentCreated(realAgent);
+        const realSection = realHost.sections[0].text({ agent: realAgent });
+        assert.match(realSection, /model: "nano"/, 'real session log yields the Explorer tier');
+        assert.doesNotMatch(realSection, /model: "opus"/, 'real session log filters the unauthorized tier');
+        const realStatus = await mockHttpCall(realHost.routes, {
+          url: `/orchestrator/status?sessionId=${encodeURIComponent(session.id)}`,
+        });
+        assert.equal(realStatus.json.subagentModelSelectionEnabled, true);
+        realHost.dispose();
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.DSH_ORCHESTRATOR_STATE_FILE;
+      else process.env.DSH_ORCHESTRATOR_STATE_FILE = prevEnv;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   console.log(`\nAll ${passed} orchestrator test suites passed.`);

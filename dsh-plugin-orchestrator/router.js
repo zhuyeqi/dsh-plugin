@@ -1,20 +1,15 @@
 /**
  * Focused DSH 0.2.x routing engine:
- *   1. Native `/plan` bidirectional fusion (`planMode` / `plan/mode` transitions via `agent.model.select()`)
- *   2. Deterministic Executor switching & error effort scaling (1st error +1 tier, consecutive error escalate)
- *   3. Telemetry-driven Circuit Breaker + Fallback recovery & capability guards
- *   4. Native Subagent auto-routing (Explorer for read-only, Executor for edits)
+ *   1. Deterministic `/plan` fusion (`planMode` / `plan/mode`): Strong in `/plan`, Executor outside `/plan`
+ *   2. Strong Planner/Advisor vs Executor switching via `agent.model.select()`
+ *   3. Subagent route observation & concrete effort resolution for model-selected 3-tier routing
  *
  * @module dsh-plugin-orchestrator/router
  */
 
-import { randomUUID } from 'node:crypto';
-import { RECOVERABLE_ERROR_CODES } from './health.js';
-
-export const SYNTHETIC_FALLBACK_PREFIX = '[orchestrator:fallback]';
+import { isSupportedMainPreset } from './state.js';
 
 const CAPABILITY_CACHE_TTL_MS = 60_000;
-const EXPLORER_PRESET_RE = /research|explore|search|read|inspect|audit|review|summar/i;
 const CJK_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/g;
 
 const EFFORT_RANK = new Map([
@@ -27,25 +22,6 @@ const EFFORT_RANK = new Map([
   ['xhigh', 5],
   ['max', 6],
 ]);
-
-/**
- * Parse `'provider/model'` or `'provider/model@effort'` strings.
- */
-export function parseModelRef(raw) {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const atIdx = trimmed.lastIndexOf('@');
-  const base = atIdx > 0 ? trimmed.slice(0, atIdx) : trimmed;
-  const effort = atIdx > 0 ? trimmed.slice(atIdx + 1).trim() : '';
-  const slashIdx = base.indexOf('/');
-  if (slashIdx <= 0 || slashIdx >= base.length - 1) return null;
-  return {
-    provider: base.slice(0, slashIdx).trim(),
-    model: base.slice(slashIdx + 1).trim(),
-    ...(effort ? { reasoningEffort: effort } : {}),
-  };
-}
 
 function listSupportedEfforts(modelInfo) {
   if (!modelInfo || typeof modelInfo !== 'object' || !modelInfo.reasoning) return [];
@@ -155,68 +131,6 @@ export function coerceReasoningEffort(requested, modelInfo) {
   return best;
 }
 
-function sortedEffortsAscending(modelInfo) {
-  const efforts = listSupportedEfforts(modelInfo);
-  return efforts
-    .filter((id) => EFFORT_RANK.has(id))
-    .sort((a, b) => (EFFORT_RANK.get(a) ?? 0) - (EFFORT_RANK.get(b) ?? 0));
-}
-
-/**
- * Step reasoning effort UP by one supported tier on the same model (for error self-healing).
- * Returns `undefined` if already at maximum or reasoning is unsupported.
- */
-export function stepEffortUp(currentEffort, modelInfo) {
-  const ordered = sortedEffortsAscending(modelInfo);
-  if (ordered.length === 0) return undefined;
-  const effective = currentEffort || modelInfo?.reasoning?.defaultEffort || ordered[0];
-  const curRank = EFFORT_RANK.get(effective);
-  if (curRank === undefined) return ordered[ordered.length - 1];
-  for (const id of ordered) {
-    if ((EFFORT_RANK.get(id) ?? 0) > curRank) return id;
-  }
-  return undefined;
-}
-
-/** Classify whether a native subagent should use `explorer` or `executor`. */
-export function classifySubagentRole(agent) {
-  const preset = agent?.session?.header?.agentPreset ?? agent?.options?.agentPreset ?? '';
-  return EXPLORER_PRESET_RE.test(String(preset)) ? 'explorer' : 'executor';
-}
-
-/**
- * Build ordered candidate list for a role (`executor` or `explorer`).
- */
-export function buildCandidates(role, rules) {
-  const list = [];
-  const seen = new Set();
-  const pushTarget = (targetRole, provider, model, effort) => {
-    if (!provider || !model) return;
-    const key = `${provider}/${model}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    list.push({
-      role: targetRole,
-      provider,
-      model,
-      ...(effort ? { reasoningEffort: effort } : {}),
-    });
-  };
-
-  if (role === 'explorer') {
-    pushTarget('explorer', rules.explorerProvider, rules.explorerModel, rules.explorerReasoningEffort);
-  }
-  pushTarget('executor', rules.executorProvider, rules.executorModel, rules.executorReasoningEffort);
-
-  for (const raw of rules.executorFallbacks || []) {
-    const parsed = parseModelRef(raw);
-    if (parsed) {
-      pushTarget('executor', parsed.provider, parsed.model, parsed.reasoningEffort ?? rules.executorReasoningEffort);
-    }
-  }
-  return list;
-}
-
 function countTextMetrics(text) {
   if (typeof text !== 'string' || !text) return { cjk: 0, other: 0 };
   const cjkMatches = text.match(CJK_RE);
@@ -250,7 +164,7 @@ export function inspectSessionContext(agent, { getTokenPressure = undefined } = 
           const m = countTextMetrics(part.text);
           cjkChars += m.cjk;
           otherChars += m.other;
-        } else if (part.type === 'tool_use' || part.type === 'tool-call' || part.type === 'tool_result') {
+        } else if (part.type === 'tool_use' || part.type === 'tool-call' || part.type === 'tool_result' || part.type === 'tool-result') {
           const m = countTextMetrics(JSON.stringify(part));
           cjkChars += m.cjk;
           otherChars += m.other;
@@ -301,6 +215,41 @@ function toSelectionObject(target) {
   };
 }
 
+/**
+ * Resolve the Agent's current preset.
+ *
+ * `session.header` is frozen creation metadata, so a preset selected later in the Session never
+ * reaches it. Prefer the tracked state record (updated from every `agent-preset/selected` event);
+ * on cold start (before the plugin has tracked the Session), scan the Session's own log before
+ * falling back to the creation header.
+ */
+function readAgentPresetId(agent, trackedPreset = undefined) {
+  if (typeof trackedPreset === 'string' && trackedPreset.trim()) return trackedPreset.trim();
+  try {
+    const session = agent?.session;
+    if (session && typeof session.ownEvents === 'function') {
+      const events = session.ownEvents();
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i];
+        if (ev?.type === 'agent-preset/selected' && typeof ev.data?.agentPreset === 'string' && ev.data.agentPreset.trim()) {
+          return ev.data.agentPreset.trim();
+        }
+      }
+    } else if (session && typeof session.eventAt === 'function' && typeof session.seq === 'number') {
+      for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+        const ev = session.eventAt(seq);
+        if (ev?.type === 'agent-preset/selected' && typeof ev.data?.agentPreset === 'string' && ev.data.agentPreset.trim()) {
+          return ev.data.agentPreset.trim();
+        }
+      }
+    }
+  } catch {
+    // Fall back to creation metadata when the session log is unreadable.
+  }
+  const raw = agent?.session?.header?.agentPreset ?? agent?.options?.agentPreset;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
 function readAgentCurrentSelection(agent) {
   const cur = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined;
   if (cur?.provider && cur?.model) {
@@ -313,22 +262,24 @@ function readAgentCurrentSelection(agent) {
   return null;
 }
 
-function buildConfig(baseConfig, target) {
-  const next = {
-    ...baseConfig,
-    provider: target.provider,
-    model: target.model,
-  };
-  if (target.reasoningEffort) {
-    next.reasoningEffort = target.reasoningEffort;
-  } else {
-    delete next.reasoningEffort;
+/**
+ * Resolve Strong (Planner / Advisor) target: explicit `plannerProvider/plannerModel`
+ * takes precedence, otherwise falls back to the session's initial `baselineTarget`.
+ */
+export function resolveStrongTarget(session, rules, fallbackSelection = null) {
+  if (rules?.plannerProvider && rules?.plannerModel) {
+    return {
+      provider: rules.plannerProvider,
+      model: rules.plannerModel,
+      ...(rules.plannerReasoningEffort ? { reasoningEffort: rules.plannerReasoningEffort } : {}),
+    };
   }
-  return next;
+  const base = session?.baselineTarget || fallbackSelection || null;
+  return base ? toSelectionObject(base) : null;
 }
 
 /**
- * Create the DSH 0.2.x pre-step router, adaptive effort controller, and circuit-breaker coordinator.
+ * Create the lean DSH 0.2.x router for dual-mode orchestration and 3-tier subagent routing.
  */
 export function createRouter({
   state,
@@ -340,7 +291,6 @@ export function createRouter({
 }) {
   const capabilityCache = new Map();
   const inFlightLookups = new Map();
-  const health = state.health;
 
   function invalidateCapabilityCache() {
     capabilityCache.clear();
@@ -383,10 +333,28 @@ export function createRouter({
     return cached.info;
   }
 
+  /**
+   * Resolve a configured reasoning effort (concrete or `auto-*`) to a DSH-accepted concrete id
+   * using cached `ModelInfo`, omitting unresolved `auto-*` tokens so DSH falls back to model default.
+   */
+  function resolveConcreteEffort(provider, model, configuredEffort, now = Date.now()) {
+    const clean = typeof configuredEffort === 'string' ? configuredEffort.trim() : '';
+    if (!clean) return undefined;
+    const info = getModelInfoSync(provider, model, now);
+    if (!info) return clean.startsWith('auto-') ? undefined : clean;
+    return coerceReasoningEffort(clean, info);
+  }
+
   async function warmConfiguredModels(rules, agents = []) {
     const targets = [];
-    for (const c of buildCandidates('explorer', rules)) {
-      targets.push([c.provider, c.model]);
+    if (rules.plannerProvider && rules.plannerModel) {
+      targets.push([rules.plannerProvider, rules.plannerModel]);
+    }
+    if (rules.executorProvider && rules.executorModel) {
+      targets.push([rules.executorProvider, rules.executorModel]);
+    }
+    if (rules.explorerProvider && rules.explorerModel) {
+      targets.push([rules.explorerProvider, rules.explorerModel]);
     }
     for (const agent of agents) {
       const cur = readAgentCurrentSelection(agent);
@@ -408,7 +376,7 @@ export function createRouter({
     const session = state.getOrCreateSession(agent.id, {
       origin: header.origin,
       parentSession: header.parentSession,
-      agentPreset: header.agentPreset ?? agent?.options?.agentPreset,
+      agentPreset: readAgentPresetId(agent, state.getSession(agent.id)?.agentPreset),
       nativePlanActive,
     });
     const current = readAgentCurrentSelection(agent);
@@ -434,12 +402,6 @@ export function createRouter({
     }
   }
 
-  /**
-   * Apply a selection without letting a failed `agent.model.select()` (the append
-   * can still throw: detached session, non-JSON payload, upstream guard) skip the
-   * state commit or corrupt the phase. Callers commit phase state only when no
-   * error is reported.
-   */
   function tryApplySelection(agent, session, target, { reason = 'selection' } = {}) {
     try {
       return { applied: applySelectionToAgent(agent, session, target), error: null };
@@ -474,159 +436,130 @@ export function createRouter({
     }
   }
 
-  function makePlannerTarget(baseline, rules, overrideEffort, now) {
-    const info = getModelInfoSync(baseline.provider, baseline.model, now);
+  function makePlannerTarget(session, baseline, rules, overrideEffort, now) {
+    const strong = resolveStrongTarget(session, rules, baseline);
+    if (!strong) return null;
+    const info = getModelInfoSync(strong.provider, strong.model, now);
     const requestedEffort = overrideEffort !== undefined
       ? overrideEffort
-      : (rules.plannerReasoningEffort || baseline.reasoningEffort);
+      : (rules.plannerReasoningEffort || strong.reasoningEffort);
     const effort = coerceReasoningEffort(requestedEffort, info);
     return {
-      provider: baseline.provider,
-      model: baseline.model,
+      provider: strong.provider,
+      model: strong.model,
       ...(effort ? { reasoningEffort: effort } : {}),
     };
   }
 
-  /**
-   * Filter candidates through telemetry Circuit Breaker + Capability Guard.
-   */
-  function selectHealthyCandidate(candidates, startIndex, { hasImage = false, estimatedTokens = 500, rules, now = Date.now(), skipKeys = null }) {
-    const skippedOpenKeys = [];
-    let lastCapReject = 'capability:unavailable';
-
-    for (let idx = startIndex; idx < candidates.length; idx += 1) {
-      const candidate = candidates[idx];
-      const key = `${candidate.provider}/${candidate.model}`;
-      if (skipKeys && skipKeys.has(key)) continue;
-
-      const gate = health.canRouteTo(key, { enabled: rules.circuitBreaker, now });
-      if (!gate.allowed) {
-        skippedOpenKeys.push(key);
-        continue;
-      }
-
-      const info = getModelInfoSync(candidate.provider, candidate.model, now);
-      if (hasImage && Array.isArray(info?.inputModalities) && !info.inputModalities.includes('image')) {
-        lastCapReject = 'capability:image-unsupported';
-        continue;
-      }
-      const win = info?.context?.contextWindow;
-      const headRoom = typeof win === 'number' && win > 0 ? Math.min(win * 0.85, Math.max(0, win - 8192)) : 0;
-      if (typeof win === 'number' && win > 0 && estimatedTokens > headRoom) {
-        lastCapReject = 'capability:context-window';
-        continue;
-      }
-
-      const effort = coerceReasoningEffort(candidate.reasoningEffort, info);
-      return {
-        candidate: {
-          ...candidate,
-          ...(effort ? { reasoningEffort: effort } : { reasoningEffort: undefined }),
-        },
-        index: idx,
-        skippedOpenKeys,
-        isProbe: gate.isProbe,
-        rejectReason: null,
-      };
+  // A cold capability cache (info null) cannot reject: both guards below read as "unknown → allow".
+  // Callers that must enforce them await warmModelInfo()/warmConfiguredModels() first.
+  function checkCandidateCapability(candidate, { hasImage = false, estimatedTokens = 500, now = Date.now() }) {
+    const info = getModelInfoSync(candidate.provider, candidate.model, now);
+    if (hasImage && Array.isArray(info?.inputModalities) && !info.inputModalities.includes('image')) {
+      return { ok: false, rejectReason: 'capability:image-unsupported' };
     }
-
-    const rejectReason = skippedOpenKeys.length > 0 && lastCapReject === 'capability:unavailable'
-      ? `circuit-breaker:all-open(${skippedOpenKeys.join(',')})`
-      : lastCapReject;
+    const win = info?.context?.contextWindow;
+    const headRoom = typeof win === 'number' && win > 0 ? Math.min(win * 0.85, Math.max(0, win - 8192)) : 0;
+    if (typeof win === 'number' && win > 0 && estimatedTokens > headRoom) {
+      return { ok: false, rejectReason: 'capability:context-window' };
+    }
+    const effort = coerceReasoningEffort(candidate.reasoningEffort, info);
     return {
-      candidate: null,
-      index: startIndex,
-      skippedOpenKeys,
-      isProbe: false,
-      rejectReason,
+      ok: true,
+      target: {
+        provider: candidate.provider,
+        model: candidate.model,
+        ...(effort ? { reasoningEffort: effort } : {}),
+      },
     };
   }
 
   function applyPlannerOutcome(agent, session, baseline, rules, { reason, action = 'planner', overrideEffort = undefined, now, skipTrace = false }) {
-    const target = makePlannerTarget(baseline, rules, overrideEffort, now);
-    const { error } = tryApplySelection(agent, session, target, { reason });
+    const target = makePlannerTarget(session, baseline, rules, overrideEffort, now);
+    if (!target) return null;
+    const { applied, error } = tryApplySelection(agent, session, target, { reason });
     if (error) return null;
-    recordDecision(session, { role: 'planner', target, reason, action, now, skipTrace });
-    session._tracedSelectionTrigger = action;
+    const unchanged = Boolean(
+      !applied
+      && session.activeTarget?.role === 'planner'
+      && sameSelection(session.activeTarget, target),
+    );
+    recordDecision(session, {
+      role: 'planner',
+      target,
+      reason,
+      action,
+      now,
+      skipTrace: skipTrace || unchanged,
+    });
+    if (!skipTrace && !unchanged) session._tracedSelectionTrigger = action;
     return { role: 'planner', target, reason, action };
   }
 
   /**
-   * Native `/plan` entry: ensure strong Planner baseline with strong thinking effort.
+   * Deterministic main-agent model reconciliation.
+   * Outside `/plan`, runs Executor; inside `/plan`, runs the Strong model at `plannerReasoningEffort || 'auto-high'`.
    */
-  function onEnterNativePlan({ agent, reason = 'native-plan:enter', now = Date.now() }) {
+  function reconcileMainAgent({ agent, nativePlanActive = undefined, reason = 'reconcile', action = undefined, now = Date.now() }) {
     if (!agent?.id) return null;
     const rules = getRules();
-    const { session, baseline } = ensureSessionAndBaseline(agent);
+    const { session, baseline } = ensureSessionAndBaseline(agent, nativePlanActive);
     if (!baseline) {
+      if (typeof nativePlanActive === 'boolean') state.syncNativePlan(agent.id, nativePlanActive);
+      return null;
+    }
+
+    const planActive = typeof nativePlanActive === 'boolean'
+      ? nativePlanActive
+      : session.nativePlanActive === true;
+
+    const presetSupported = isSupportedMainPreset(session.agentPreset);
+    if (!rules.enabled || session.locked || !presetSupported) {
+      state.syncNativePlan(agent.id, presetSupported ? planActive : false);
+      // When locked, disabled, or on an unsupported preset (e.g. `minimal`), keep the session baseline verbatim.
+      const restoreTarget = toSelectionObject(baseline);
+      if (!restoreTarget) return null;
+      const bypassReason = !presetSupported
+        ? 'bypass:unsupported-preset'
+        : (session.locked ? 'bypass:session-locked' : 'bypass:disabled');
+      const { applied, error } = tryApplySelection(agent, session, restoreTarget, {
+        reason: bypassReason,
+      });
+      if (error) return null;
+      const unchanged = Boolean(!applied && session.activeTarget?.role === 'baseline' && sameSelection(session.activeTarget, restoreTarget));
+      if (!presetSupported) {
+        state.commitMainPhase(agent.id, { phase: 'idle', nativePlanActive: false, reason: bypassReason });
+      }
+      recordDecision(session, {
+        role: 'baseline',
+        target: restoreTarget,
+        reason: bypassReason,
+        action: 'bypass',
+        now,
+        skipTrace: !rules.enabled || !presetSupported || unchanged,
+      });
+      return { role: 'baseline', target: restoreTarget, reason: bypassReason, action: 'bypass' };
+    }
+
+    if (planActive) {
+      const planEffort = rules.plannerReasoningEffort || 'auto-high';
+      const outcome = applyPlannerOutcome(agent, session, baseline, rules, {
+        reason,
+        action: action || 'native-plan-enter',
+        overrideEffort: planEffort,
+        now,
+      });
+      if (!outcome) {
+        state.syncNativePlan(agent.id, true);
+        return null;
+      }
       state.enterNativePlan(agent.id, reason);
-      return null;
-    }
-    if (!rules.enabled || session.locked) {
-      // Still mirror DSH's plan truth; only the selection is bypassed.
-      state.syncNativePlan(agent.id, true);
-      return applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: session.locked ? 'bypass:session-locked' : 'disabled',
-        action: 'bypass',
-        now,
-        skipTrace: !rules.enabled,
-      });
-    }
-    if (session.nativePlanActive && session.phase === 'plan' && session.activeTarget?.role === 'planner') {
-      return null;
-    }
-    const planEffort = rules.plannerReasoningEffort || 'auto-high';
-    const outcome = applyPlannerOutcome(agent, session, baseline, rules, {
-      reason,
-      action: 'native-plan-enter',
-      overrideEffort: planEffort,
-      now,
-    });
-    if (!outcome) {
-      // Selection failed: record the plan truth without claiming new counters.
-      state.syncNativePlan(agent.id, true);
-      return null;
-    }
-    // Commit the phase only after the durable selection landed, so a failed
-    // `model.select()` can no longer leave `phase=plan` with an executor model.
-    state.enterNativePlan(agent.id, reason);
-    return outcome;
-  }
-
-  /**
-   * Native `/plan` exit (e.g. user approved `exit_plan_mode` or toggled `/plan off`):
-   * deterministically switches to the user's configured healthy & capable Executor
-   * (honoring explicit model + reasoning effort, even when same-model effort overrides apply).
-   */
-  function onExitNativePlan({ agent, reason = 'native-plan:approved', now = Date.now() }) {
-    if (!agent?.id) return null;
-    const rules = getRules();
-    const { session, baseline } = ensureSessionAndBaseline(agent);
-    if (!baseline) {
-      state.syncNativePlan(agent.id, false);
-      return null;
+      return outcome;
     }
 
-    if (!rules.enabled || session.locked) {
-      state.exitNativePlan(agent.id, {
-        switched: false,
-        reason: session.locked ? 'bypass:session-locked' : 'disabled',
-      });
-      return applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: session.locked ? 'bypass:session-locked' : 'disabled',
-        action: 'bypass',
-        now,
-        skipTrace: !rules.enabled,
-      });
-    }
-
-    if (!session.nativePlanActive && session.phase === 'execute' && session.activeTarget?.role === 'executor') {
-      return null;
-    }
-
-    const candidates = buildCandidates('executor', rules);
-    if (candidates.length === 0) {
-      state.exitNativePlan(agent.id, { switched: false, reason: 'bypass:executor-unconfigured' });
+    // Outside `/plan`: deterministically run Executor.
+    if (!rules.executorProvider || !rules.executorModel) {
+      state.commitMainPhase(agent.id, { phase: 'idle', nativePlanActive: false, reason: 'bypass:executor-unconfigured' });
       return applyPlannerOutcome(agent, session, baseline, rules, {
         reason: 'bypass:executor-unconfigured',
         action: 'planner',
@@ -635,255 +568,126 @@ export function createRouter({
     }
 
     const ctxInfo = inspectSessionContext(agent, { getTokenPressure });
-    const picked = selectHealthyCandidate(candidates, 0, { ...ctxInfo, rules, now });
-    if (!picked.candidate) {
-      state.exitNativePlan(agent.id, { switched: false, reason: picked.rejectReason });
+    const execCheck = checkCandidateCapability({
+      provider: rules.executorProvider,
+      model: rules.executorModel,
+      reasoningEffort: rules.executorReasoningEffort,
+    }, { ...ctxInfo, now });
+
+    if (!execCheck.ok) {
+      state.commitMainPhase(agent.id, { phase: 'idle', nativePlanActive: false, reason: execCheck.rejectReason });
       return applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: picked.rejectReason,
+        reason: execCheck.rejectReason,
         action: 'fallback-planner',
         now,
       });
     }
 
-    const probeKey = `${picked.candidate.provider}/${picked.candidate.model}`;
-    if (picked.isProbe) {
-      health.claimProbe(probeKey, now);
-    }
-
-    const cbNote = picked.skippedOpenKeys.length > 0
-      ? `circuit-breaker:skipped(${picked.skippedOpenKeys.join(',')});`
-      : '';
-    const fullReason = `${cbNote}${reason}`;
-
-    // Select BEFORE committing the phase: a throw here must not leave
-    // `phase=execute` (Dock: “已切换执行”) while the model is still the Planner.
-    const { error } = tryApplySelection(agent, session, picked.candidate, { reason: fullReason });
+    const { applied, error } = tryApplySelection(agent, session, execCheck.target, { reason });
     if (error) {
-      if (picked.isProbe) health.releaseProbe(probeKey);
-      // DSH plan mode is off; mirror that without claiming an executor phase.
       state.syncNativePlan(agent.id, false);
       session.lastDecisionReason = 'bypass:apply-failed';
       return null;
     }
 
-    state.exitNativePlan(agent.id, { switched: true, reason: fullReason });
-    session.fallbackIndex = picked.index;
-    recordDecision(session, {
-      role: picked.candidate.role,
-      target: picked.candidate,
-      reason: fullReason,
-      action: 'execute-switch',
-      now,
+    const unchanged = Boolean(
+      !applied
+      && session.phase === 'execute'
+      && session.activeTarget?.role === 'executor'
+      && sameSelection(session.activeTarget, execCheck.target),
+    );
+    state.commitMainPhase(agent.id, {
+      phase: 'execute',
+      nativePlanActive: false,
+      reason: unchanged ? session.lastDecisionReason || reason : reason,
     });
-    session._tracedSelectionTrigger = 'execute-switch';
+    const act = action || 'execute-switch';
+    recordDecision(session, {
+      role: 'executor',
+      target: execCheck.target,
+      reason: unchanged ? (session.lastDecisionReason || reason) : reason,
+      action: act,
+      now,
+      skipTrace: unchanged,
+    });
+    if (!unchanged) session._tracedSelectionTrigger = act;
     return {
-      role: picked.candidate.role,
-      target: picked.candidate,
-      reason: fullReason,
-      action: 'execute-switch',
+      role: 'executor',
+      target: execCheck.target,
+      reason,
+      action: act,
     };
   }
 
-  /** Resolve the turn a recorded outcome belongs to, falling back to the last seen turn. */
-  function resolveOutcomeTurn(session, turn) {
-    if (typeof turn === 'number' && Number.isFinite(turn)) return turn;
-    return typeof session?.lastTurn === 'number' && Number.isFinite(session.lastTurn)
-      ? session.lastTurn
-      : undefined;
-  }
-
-  function recordExecuteRunOutcome(session, { reworked, turn = undefined, now = Date.now(), modelKeyOverride = '' }) {
-    if (!session || session.isSubagent) return;
-    const outcomeTurn = resolveOutcomeTurn(session, turn);
-    if (outcomeTurn !== undefined && session.lastExecuteOutcomeTurn === outcomeTurn) return;
-    const key = modelKeyOverride || (
-      session.activeTarget?.role !== 'planner'
-      && session.activeTarget?.provider
-      && session.activeTarget?.model
-        ? `${session.activeTarget.provider}/${session.activeTarget.model}`
-        : ''
-    );
-    if (!key) return;
-    health.recordExecutionOutcome(key, { reworked, now });
-    if (outcomeTurn !== undefined) session.lastExecuteOutcomeTurn = outcomeTurn;
-  }
-
-  /**
-   * Map DSH's `turn/end` reason onto executor-rework telemetry.
-   * `null` means "do not count this turn at all".
-   */
-  function classifyTurnOutcome(reasonKind) {
-    switch (reasonKind) {
-      case undefined:
-      case 'completed':
-      case 'max-tokens':
-        return false;
-      case 'error':
-        return true;
-      case 'aborted':
-      case 'blocked':
-      case 'interrupted':
-      case 'forked':
-        return null;
-      default:
-        // Unknown future kinds: stay conservative rather than counting a clean run.
-        return null;
+  function onEnterNativePlan({ agent, reason = 'native-plan:enter', now = Date.now() }) {
+    if (!agent?.id) return null;
+    const session = state.getSession(agent.id);
+    if (session?.nativePlanActive && session?.phase === 'plan' && session?.activeTarget?.role === 'planner') {
+      return null;
     }
+    return reconcileMainAgent({
+      agent,
+      nativePlanActive: true,
+      reason,
+      action: 'native-plan-enter',
+      now,
+    });
   }
 
-  function onTurnEndSync({ sessionId, reasonKind = undefined, turn = undefined, now = Date.now() }) {
-    if (!sessionId) return;
-    const session = state.getSession(sessionId);
-    if (!session || session.isSubagent) return;
-    if (session.phase !== 'execute' || session.executeSteps <= 0) return;
-    const reworked = classifyTurnOutcome(reasonKind);
-    if (reworked === null) return;
-    recordExecuteRunOutcome(session, { reworked, turn, now });
+  function onExitNativePlan({ agent, reason = 'native-plan:approved', now = Date.now() }) {
+    if (!agent?.id) return null;
+    const session = state.getSession(agent.id);
+    if (session && !session.nativePlanActive && session.phase === 'execute' && session.activeTarget?.role === 'executor') {
+      return null;
+    }
+    return reconcileMainAgent({
+      agent,
+      nativePlanActive: false,
+      reason,
+      action: 'execute-switch',
+      now,
+    });
   }
 
-  /**
-   * Turn entry handler (runs synchronously in `agent/inbox/claimed` or fallback `agent/pre-step`).
-   * Deterministic: `/plan` active uses `auto-high` (or configured Planner effort), normal turns
-   * keep the user's Planner baseline without heuristic downgrades.
-   */
   function onNewUserTurnSync({ agent, nativePlanActive = false, now = Date.now() }) {
     if (!agent?.id) return null;
-    const rules = getRules();
-    const { session, baseline } = ensureSessionAndBaseline(agent, nativePlanActive);
-    if (!baseline) return null;
-
-    if (!rules.enabled || session.locked) {
-      state.syncNativePlan(agent.id, nativePlanActive);
-      return applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: session.locked ? 'bypass:session-locked' : 'disabled',
-        action: 'bypass',
-        now,
-        skipTrace: !rules.enabled,
-      });
-    }
-
+    ensureSessionAndBaseline(agent, nativePlanActive);
     state.onNewUserTurn(agent.id, { nativePlanActive });
-
-    if (nativePlanActive) {
-      const planEffort = rules.plannerReasoningEffort || 'auto-high';
-      return applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: 'native-plan:turn',
-        action: 'native-plan-enter',
-        overrideEffort: planEffort,
-        now,
-      });
-    }
-
-    return applyPlannerOutcome(agent, session, baseline, rules, {
-      reason: 'turn:planner-baseline',
-      action: 'planner',
+    return reconcileMainAgent({
+      agent,
+      nativePlanActive,
+      reason: nativePlanActive ? 'native-plan:turn' : 'turn:execute',
+      action: nativePlanActive ? 'native-plan-enter' : 'execute-switch',
       now,
     });
   }
 
   /**
-   * Step-end transition handler: runs in a microtask after `step/end` publishes;
-   * mid-turn switches land one step later.
-   * Strictly deterministic event transitions:
-   *   1. Pending native `/plan` transitions (enter -> strong Planner; Approve exit -> Executor)
-   *   2. Hold strong Planner while inside `/plan`
-   *   3. Consecutive tool errors >= threshold -> escalate to strong Planner
-   *   4. First tool error -> bump effort +1 tier on the SAME model
-   *   5. Execute step checkpoint -> escalate to strong Planner
+   * Drift repair at a step boundary: bring the model and the plan flags back in line with the plan
+   * mode DSH has committed. A selection the user has merely queued is invisible here; DSH logs it at
+   * the next pre-step and the `plan/mode` event does the switch.
    */
-  function onStepEndSync({ agent, turn = undefined, nextNativePlanActive = undefined, now = Date.now() }) {
+  function onStepEndSync({ agent, nextNativePlanActive = undefined, now = Date.now() }) {
     if (!agent?.id) return null;
     const rules = getRules();
     const session = state.getSession(agent.id);
-    if (!session || session.isSubagent || session.locked || !rules.enabled) return null;
+    if (!session || session.isSubagent || session.locked || !rules.enabled || !isSupportedMainPreset(session.agentPreset)) return null;
 
-    const baseline = session.baselineTarget || readAgentCurrentSelection(agent);
-    if (!baseline) return null;
-
-    // 1. Native `/plan` transition takes top priority (e.g. `exit_plan_mode` Approved!)
     if (typeof nextNativePlanActive === 'boolean') {
       if (!session.nativePlanActive && nextNativePlanActive) {
-        return onEnterNativePlan({ agent, reason: 'native-plan:pending-enter', now });
+        return onEnterNativePlan({ agent, reason: 'native-plan:enter', now });
       }
       if (session.nativePlanActive && !nextNativePlanActive) {
         return onExitNativePlan({ agent, reason: 'native-plan:approved', now });
       }
     }
-
-    // 2. While inside native `/plan`, hold Planner at plan effort
-    if (session.phase === 'plan' || session.nativePlanActive) {
-      return null;
-    }
-
-    // 3. Consecutive error escalation / recovery
-    if (session.consecutiveToolErrors >= rules.maxConsecutiveErrors) {
-      if (session.phase === 'execute') {
-        recordExecuteRunOutcome(session, { reworked: true, turn, now });
-        const outcome = applyPlannerOutcome(agent, session, baseline, rules, {
-          reason: `escalate:consecutive-errors(${session.consecutiveToolErrors})`,
-          action: 'escalate-planner',
-          overrideEffort: rules.plannerReasoningEffort || 'auto-high',
-          now,
-        });
-        if (!outcome) return null;
-        state.escalateToPlanner(agent.id, `consecutive-tool-errors:${session.consecutiveToolErrors}`);
-        logger?.warn?.(`orchestrator: session ${agent.id} hit ${session.consecutiveToolErrors} consecutive tool errors; escalating to Planner`);
-        return outcome;
-      }
-      if (rules.adaptiveEffort && session.phase === 'idle') {
-        return applyPlannerOutcome(agent, session, baseline, rules, {
-          reason: `adaptive:restore-effort-on-errors(${session.consecutiveToolErrors})`,
-          action: 'adaptive-effort-up',
-          overrideEffort: rules.plannerReasoningEffort || 'auto-high',
-          now,
-        });
-      }
-    }
-
-    // 4. First tool error -> bump reasoning effort UP one tier on the SAME model (preserves KV cache!)
-    if (session.consecutiveToolErrors === 1 && rules.adaptiveEffort && !session.effortBumpedOnError) {
-      const current = readAgentCurrentSelection(agent) || session.activeTarget || baseline;
-      const info = getModelInfoSync(current.provider, current.model, now);
-      const higher = stepEffortUp(current.reasoningEffort, info);
-      if (higher) {
-        const bumpedTarget = { provider: current.provider, model: current.model, reasoningEffort: higher };
-        const bumped = tryApplySelection(agent, session, bumpedTarget, { reason: 'adaptive-effort-up' });
-        if (bumped.error) return null;
-        session.effortBumpedOnError = true;
-        const role = session.activeTarget?.role || (session.phase === 'execute' ? 'executor' : 'planner');
-        recordDecision(session, {
-          role,
-          target: bumpedTarget,
-          reason: `adaptive:effort-up-on-error(${current.reasoningEffort || 'default'}->${higher})`,
-          action: 'adaptive-effort-up',
-          now,
-        });
-        session._tracedSelectionTrigger = 'adaptive-effort-up';
-        return { role, target: bumpedTarget, action: 'adaptive-effort-up' };
-      }
-    }
-
-    // 5. Execute step checkpoint
-    if (session.phase === 'execute' && session.executeSteps >= rules.maxExecuteSteps) {
-      recordExecuteRunOutcome(session, { reworked: false, turn, now });
-      const outcome = applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: `checkpoint:max-execute-steps(${session.executeSteps})`,
-        action: 'checkpoint-planner',
-        overrideEffort: rules.plannerReasoningEffort || 'auto-high',
-        now,
-      });
-      if (!outcome) return null;
-      state.escalateToPlanner(agent.id, `max-execute-steps:${session.executeSteps}`);
-      logger?.info?.(`orchestrator: session ${agent.id} reached ${session.executeSteps} execute steps; checkpointing on Planner`);
-      return outcome;
-    }
-
     return null;
   }
 
   /**
-   * Native subagent creation handler: routes read-only presets to Explorer and write presets to Executor,
-   * honoring Circuit Breaker & Capability Guards.
+   * Observe a newly created native subagent on `agent/created`.
+   * Subagent model selection is driven by the calling model via prompt-guided explicit routes
+   * (or parent inheritance when omitted); the router records the chosen tier without overriding it.
    */
   async function routeSubagentCreated({ agent, now = Date.now() }) {
     if (!agent?.id) return null;
@@ -892,373 +696,165 @@ export function createRouter({
     if (!baseline) return null;
 
     await warmModelInfo(baseline.provider, baseline.model, now);
-    if (!rules.enabled || session.locked || !session.isSubagent) {
-      if (rules.enabled && !session.locked && !session.isSubagent && rules.plannerReasoningEffort) {
-        return applyPlannerOutcome(agent, session, baseline, rules, {
-          reason: 'created:planner-effort',
-          action: 'planner',
-          now,
-        });
-      }
-      return null;
+    if (!session.isSubagent) {
+      return reconcileMainAgent({
+        agent,
+        nativePlanActive: false,
+        reason: 'created:execute',
+        action: 'execute-switch',
+        now,
+      });
     }
 
-    if (!rules.routeSubagents) {
-      return applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: 'subagent:routing-disabled',
-        action: 'bypass',
-        now,
-      });
-    }
-    if (!rules.executorProvider || !rules.executorModel) {
-      return applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: 'bypass:executor-unconfigured',
-        action: 'bypass',
-        now,
-      });
+    const target = toSelectionObject(baseline);
+    if (!target) return null;
+
+    if (!rules.enabled || session.locked || !rules.routeSubagents) {
+      const reason = session.locked
+        ? 'bypass:session-locked'
+        : !rules.enabled ? 'bypass:disabled' : 'subagent:routing-disabled';
+      recordDecision(session, { role: 'baseline', target, reason, action: 'bypass', now, skipTrace: !rules.enabled });
+      session._tracedSelectionTrigger = 'bypass';
+      return { role: 'baseline', target, reason, action: 'bypass' };
     }
 
     const parent = session.parentSession ? state.getSession(session.parentSession) : null;
     const parentAgent = session.parentSession && typeof getLiveAgent === 'function'
       ? getLiveAgent(session.parentSession)
       : null;
-    const parentInherited = [
-      parent?.activeTarget,
-      parentAgent ? readAgentCurrentSelection(parentAgent) : null,
-      parent?.baselineTarget,
-    ].filter(Boolean);
-    const explicitDifferent = Boolean(
-      !rules.overrideExplicitSubagentModel
-      && parentInherited.length > 0
-      && !parentInherited.some((t) => sameTarget(baseline, t)),
-    );
-    if (explicitDifferent) {
-      return applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: 'subagent:preserve-explicit-model',
-        action: 'bypass',
-        now,
-      });
+    const parentStrong = resolveStrongTarget(parent || session, rules, parent?.baselineTarget || baseline);
+    const inheritedRoute = (parentAgent ? readAgentCurrentSelection(parentAgent) : null)
+      ?? parent?.activeTarget
+      ?? parent?.baselineTarget
+      ?? null;
+
+    if (inheritedRoute && !sameSelection(baseline, inheritedRoute)) {
+      let role = 'explicit';
+      let reason = 'subagent:preserve-explicit-model';
+      let action = 'bypass';
+
+      if (!sameTarget(baseline, inheritedRoute)) {
+        if (rules.explorerProvider && rules.explorerModel
+          && sameTarget(baseline, { provider: rules.explorerProvider, model: rules.explorerModel })) {
+          role = 'explorer';
+          reason = 'subagent:explorer';
+          action = 'subagent-route';
+        } else if (parentStrong && sameTarget(baseline, parentStrong)) {
+          role = 'advisor';
+          reason = 'subagent:advisor';
+          action = 'subagent-route';
+        } else if (rules.executorProvider && rules.executorModel
+          && sameTarget(baseline, { provider: rules.executorProvider, model: rules.executorModel })) {
+          role = 'executor';
+          reason = 'subagent:executor';
+          action = 'subagent-route';
+        }
+      }
+
+      recordDecision(session, { role, target, reason, action, now });
+      session._tracedSelectionTrigger = action;
+      return { role, target, reason, action };
     }
 
-    const role = classifySubagentRole(agent);
-    const candidates = buildCandidates(role, rules);
-    await Promise.all(candidates.map((c) => warmModelInfo(c.provider, c.model, now)));
-
-    const ctxInfo = inspectSessionContext(agent, { getTokenPressure });
-    const picked = selectHealthyCandidate(candidates, 0, { ...ctxInfo, rules, now });
-    if (!picked.candidate) {
-      return applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: picked.rejectReason,
-        action: 'bypass',
-        now,
-      });
-    }
-
-    if (sameTarget(picked.candidate, baseline)) {
-      return applyPlannerOutcome(agent, session, baseline, rules, {
-        reason: 'bypass:same-as-main-model',
-        action: 'bypass',
-        now,
-      });
-    }
-
-    const probeKey = `${picked.candidate.provider}/${picked.candidate.model}`;
-    if (picked.isProbe) {
-      health.claimProbe(probeKey, now);
-    }
-
-    const cbNote = picked.skippedOpenKeys.length > 0
-      ? `circuit-breaker:skipped(${picked.skippedOpenKeys.join(',')});`
-      : '';
-    const reason = `${cbNote}subagent:${picked.candidate.role}`;
-    const { error } = tryApplySelection(agent, session, picked.candidate, { reason });
-    if (error) {
-      if (picked.isProbe) health.releaseProbe(probeKey);
-      return null;
-    }
-    session.fallbackIndex = picked.index;
-    recordDecision(session, {
-      role: picked.candidate.role,
-      target: picked.candidate,
-      reason,
-      action: 'subagent-route',
-      now,
-    });
-    session._tracedSelectionTrigger = 'subagent-route';
-    return { role: picked.candidate.role, target: picked.candidate, reason, action: 'subagent-route' };
+    const inheritedRole = parent?.activeTarget?.role || 'executor';
+    const reason = 'subagent:inherit-parent';
+    recordDecision(session, { role: inheritedRole, target, reason, action: 'bypass', now });
+    session._tracedSelectionTrigger = 'bypass';
+    return { role: inheritedRole, target, reason, action: 'bypass' };
   }
 
-  /** Immediately restore an agent back to its Planner baseline (e.g. on lock or disable). */
+  /**
+   * Put the Agent back on the Session's own baseline route. The decision is labelled `baseline`
+   * rather than `planner`: the baseline may well be the Executor route, and calling it the Strong
+   * model in the trace and the Dock misreports what the next step actually runs.
+   */
   function restoreBaselineOnAgent(agent) {
     if (!agent?.id) return false;
     const session = state.getSession(agent.id);
     if (!session?.baselineTarget) return false;
     const { applied, error } = tryApplySelection(agent, session, session.baselineTarget, { reason: 'restore-baseline' });
     if (error) return false;
-    session.activeTarget = {
-      ...session.baselineTarget,
-      role: 'planner',
-    };
+    const target = toSelectionObject(session.baselineTarget);
+    if (!target) return false;
+    recordDecision(session, {
+      role: 'baseline',
+      target,
+      reason: 'restore-baseline',
+      action: 'bypass',
+      now: Date.now(),
+      skipTrace: !applied,
+    });
     return applied;
   }
 
   /**
-   * Observe `agent/request`.
-   * On DSH 0.2.x (`agent.model.select` exists), NEVER mutates `provider`/`model`/`reasoningEffort`;
-   * records step start time & selection snapshot and returns `baseConfig` verbatim.
+   * Observe `agent/request`. The step's route was fixed by `agent.model.select()` before step
+   * preparation, so this only records which tier serves the step; it never mutates the config —
+   * the loop rejects a proposal that changes provider, model, or reasoning effort.
    */
-  async function decideRequest({ agent, turn, step, baseConfig, now = Date.now() }) {
+  async function decideRequest({ agent, baseConfig, now = Date.now() }) {
     const rules = getRules();
     const { session } = ensureSessionAndBaseline(agent);
     if (!session.baselineTarget && baseConfig?.provider && baseConfig?.model) {
       session.baselineTarget = toSelectionObject(baseConfig);
     }
+    if (!rules.enabled) return baseConfig;
+    if (!session.isSubagent && !isSupportedMainPreset(session.agentPreset)) return baseConfig;
 
-    const stepKey = `${turn}:${step}`;
-    const isNewStep = session.lastStepKey !== stepKey;
-    if (isNewStep) {
-      session.lastStepKey = stepKey;
-      session.stepRetryCount = 0;
-    }
-    session.stepStartedAt = now;
+    const actualTarget = toSelectionObject(baseConfig) || session.activeTarget || session.baselineTarget;
+    if (!actualTarget) return baseConfig;
 
-    if (!rules.enabled) {
+    // The step runs the session's own route instead of the Executor it was switched to: none of this
+    // plugin is in effect, so do not label it a routing decision.
+    if (
+      !session.isSubagent
+      && session.phase === 'execute'
+      && session.activeTarget?.role === 'executor'
+      && session.baselineTarget
+      && sameTarget(actualTarget, session.baselineTarget)
+      && !sameTarget(session.activeTarget, actualTarget)
+    ) {
       return baseConfig;
     }
 
-    if (typeof agent?.model?.select === 'function') {
-      const actualTarget = toSelectionObject(baseConfig) || session.activeTarget || session.baselineTarget;
-      // Deferred microtask switches land after the current step already captured
-      // the previous Planner selection; do not clobber `activeTarget` back to
-      // Planner or count that lagged Planner step as an execute step.
-      if (
-        !session.isSubagent
-        && session.phase === 'execute'
-        && session.activeTarget?.role === 'executor'
-        && session.baselineTarget
-        && actualTarget
-        && sameTarget(actualTarget, session.baselineTarget)
-        && !sameTarget(session.activeTarget, actualTarget)
-      ) {
-        return baseConfig;
-      }
-
-      let role = 'planner';
-      if (session.activeTarget && sameTarget(session.activeTarget, actualTarget)) {
-        role = session.activeTarget.role || 'planner';
-      } else if (session.baselineTarget && !sameTarget(session.baselineTarget, actualTarget)) {
-        role = session.isSubagent ? classifySubagentRole(agent) : 'executor';
-      }
-
-      if (isNewStep && !session.isSubagent && session.phase === 'execute' && role !== 'planner') {
-        session.executeSteps += 1;
-      }
-
-      const alreadyTraced = Boolean(session._tracedSelectionTrigger);
-      session._tracedSelectionTrigger = '';
-      if (actualTarget) {
-        const prevTarget = session.activeTarget;
-        const unchanged = Boolean(
-          prevTarget
-          && prevTarget.role === role
-          && sameSelection(prevTarget, actualTarget),
-        );
-        recordDecision(session, {
-          role,
-          target: actualTarget,
-          reason: session.lastDecision?.reason || (role === 'planner' ? `phase:${session.phase}` : 'execute:step'),
-          action: session.lastDecision?.action || (role === 'planner' ? 'planner' : 'execute-step'),
-          now,
-          skipTrace: alreadyTraced || unchanged,
-        });
-      }
-      return baseConfig;
+    let role = 'planner';
+    if (session.activeTarget && sameTarget(session.activeTarget, actualTarget)) {
+      role = session.activeTarget.role || 'planner';
+    } else if (session.baselineTarget && !sameTarget(session.baselineTarget, actualTarget)) {
+      role = session.isSubagent ? 'explicit' : 'executor';
     }
 
-    // Legacy mock runtime without agent.model.select
-    const target = session.activeTarget || session.baselineTarget || toSelectionObject(baseConfig);
-    return target ? buildConfig(baseConfig, target) : baseConfig;
-  }
-
-  function triggerModernFallbackTurn(agent, code, targetLabel) {
-    if (typeof agent?.cancel !== 'function' || typeof agent?.followup !== 'function') return false;
-    agent.cancel({ kind: 'hook', reason: 'orchestrator-fallback' }, { keepInbox: true });
-    agent.followup({
-      id: randomUUID(),
-      role: 'user',
-      source: { kind: 'orchestrator', form: 'fallback' },
-      content: [{
-        type: 'text',
-        text: `${SYNTHETIC_FALLBACK_PREFIX} Previous model request failed (${code || 'error'}). Switched to ${targetLabel}; continue from the current state without repeating completed work.`,
-      }],
-    });
-    return true;
-  }
-
-  /**
-   * Handle `agent/request-error` AFTER `dsh-llm-retry` has exhausted same-model retries.
-   * Updates Circuit Breaker health telemetry and switches to the next healthy fallback
-   * via `agent.model.select()` + `cancel({ kind: 'hook' }, { keepInbox: true })` + `followup(...)`.
-   */
-  function decideErrorRecovery({ agent, turn, step, failure, now = Date.now() }) {
-    const rules = getRules();
-    if (!rules.enabled) return undefined;
-
-    const session = state.getSession(agent?.id);
-    if (!session) return undefined;
-
-    const activeTarget = session.activeTarget || readAgentCurrentSelection(agent);
-    const failedKey = activeTarget?.provider && activeTarget?.model
-      ? `${activeTarget.provider}/${activeTarget.model}`
-      : '';
-    const code = typeof failure?.code === 'string' ? failure.code : '';
-    const isRecoverable = !code || RECOVERABLE_ERROR_CODES.has(code);
-
-    // Unsupported effort is a parameter mismatch, not a broken model: retry on
-    // the SAME model without `reasoningEffort` instead of opening a circuit breaker.
-    if (code === 'UNSUPPORTED_REASONING_EFFORT' && activeTarget?.provider && activeTarget?.model && activeTarget?.reasoningEffort) {
-      if (session.locked) return undefined;
-      const stepKey = `${turn}:${step}`;
-      if (session.lastStepKey !== stepKey) {
-        session.lastStepKey = stepKey;
-        session.stepRetryCount = 0;
-      }
-      if (session.stepRetryCount >= 2 || (session.fallbackAttemptsThisTurn || 0) >= 4) {
-        return undefined;
-      }
-      session.stepRetryCount += 1;
-      session.fallbackAttemptsThisTurn = (session.fallbackAttemptsThisTurn || 0) + 1;
-
-      const stripped = { provider: activeTarget.provider, model: activeTarget.model };
-      const hasPreStepSelect = typeof agent?.model?.select === 'function';
-      if (hasPreStepSelect) {
-        const { error } = tryApplySelection(agent, session, stripped, { reason: 'fallback:strip-unsupported-effort' });
-        if (error) return undefined;
-      }
-      const keptRole = activeTarget.role || (session.phase === 'execute' ? 'executor' : 'planner');
-      recordDecision(session, {
-        role: keptRole,
-        target: stripped,
-        reason: 'fallback:strip-unsupported-effort',
-        action: 'fallback-retry',
-        now,
-      });
-      session._tracedSelectionTrigger = 'fallback';
-      if (hasPreStepSelect) {
-        triggerModernFallbackTurn(agent, code, `${stripped.provider}/${stripped.model}`);
-        return undefined;
-      }
-      return { kind: 'retry' };
-    }
-
-    // Always record telemetry in Health Ledger (even if session is locked or active role is planner)
-    if (failedKey && isRecoverable) {
-      const tripped = health.recordFailure(failedKey, code || 'ERROR', now);
-      if (tripped.tripped) {
-        logger?.warn?.(
-          `orchestrator: circuit breaker OPEN for ${failedKey} (${tripped.cooldownMs}ms, code=${code || 'error'})`,
-        );
-      }
-    }
-
-    if (session.locked) return undefined;
-    const activeRole = activeTarget?.role;
-    if (!activeRole || activeRole === 'planner') return undefined;
-    if (!isRecoverable) return undefined;
-
-    const stepKey = `${turn}:${step}`;
-    if (session.lastStepKey !== stepKey) {
-      session.lastStepKey = stepKey;
-      session.stepRetryCount = 0;
-    }
-
-    const role = session.isSubagent ? classifySubagentRole(agent) : 'executor';
-    const candidates = buildCandidates(role, rules);
-    const attemptCap = candidates.length + 1;
-    if ((session.fallbackAttemptsThisTurn || 0) >= attemptCap || session.stepRetryCount >= attemptCap) {
-      return undefined;
-    }
-    session.stepRetryCount += 1;
-    session.fallbackAttemptsThisTurn = (session.fallbackAttemptsThisTurn || 0) + 1;
-
-    const hasPreStepSelect = typeof agent?.model?.select === 'function';
-    const ctxInfo = inspectSessionContext(agent, { getTokenPressure });
-    const skipKeys = new Set(failedKey ? [failedKey] : []);
-    const picked = selectHealthyCandidate(candidates, session.fallbackIndex + 1, {
-      ...ctxInfo,
-      rules,
+    const alreadyTraced = Boolean(session._tracedSelectionTrigger);
+    session._tracedSelectionTrigger = '';
+    const unchanged = Boolean(
+      session.activeTarget
+      && session.activeTarget.role === role
+      && sameSelection(session.activeTarget, actualTarget),
+    );
+    recordDecision(session, {
+      role,
+      target: actualTarget,
+      reason: session.lastDecision?.reason || (role === 'planner' ? `phase:${session.phase}` : 'execute:step'),
+      action: session.lastDecision?.action || (role === 'planner' ? 'planner' : 'execute-step'),
       now,
-      skipKeys,
+      skipTrace: alreadyTraced || unchanged,
     });
-
-    if (picked.candidate) {
-      const probeKey = `${picked.candidate.provider}/${picked.candidate.model}`;
-      if (picked.isProbe) {
-        health.claimProbe(probeKey, now);
-      }
-      const targetLabel = `${picked.candidate.provider}/${picked.candidate.model}`;
-      logger?.warn?.(
-        `orchestrator: ${session.sessionId} request failed (${code || 'error'}); falling back to ${targetLabel}`,
-      );
-      if (hasPreStepSelect) {
-        const { error } = tryApplySelection(agent, session, picked.candidate, { reason: `fallback:${code || 'error'}` });
-        if (error) {
-          if (picked.isProbe) health.releaseProbe(probeKey);
-          return undefined;
-        }
-      }
-      session.fallbackIndex = picked.index;
-      recordDecision(session, {
-        role: picked.candidate.role,
-        target: picked.candidate,
-        reason: `fallback:${code || 'error'}`,
-        action: 'fallback-retry',
-        now,
-      });
-      session._tracedSelectionTrigger = 'fallback';
-      if (hasPreStepSelect) {
-        triggerModernFallbackTurn(agent, code, targetLabel);
-        return undefined;
-      }
-      return { kind: 'retry' };
-    }
-
-    // All fallbacks exhausted or circuit-open -> escalate non-subagent back to Planner baseline
-    if (!session.isSubagent && session.baselineTarget) {
-      recordExecuteRunOutcome(session, { reworked: true, turn, now, modelKeyOverride: failedKey });
-      const outcome = applyPlannerOutcome(agent, session, session.baselineTarget, rules, {
-        reason: `fallback-escalate:${code || 'error'}`,
-        action: 'escalate-planner',
-        overrideEffort: rules.plannerReasoningEffort || 'auto-high',
-        now,
-      });
-      if (!outcome) return undefined;
-      state.escalateToPlanner(session.sessionId, `executor-failed:${code || 'error'}`);
-      logger?.warn?.(`orchestrator: all executor fallbacks exhausted for ${session.sessionId}; escalating to Planner`);
-      if (hasPreStepSelect) {
-        const targetLabel = `${outcome.target.provider}/${outcome.target.model}`;
-        triggerModernFallbackTurn(agent, code, targetLabel);
-        return undefined;
-      }
-      return { kind: 'retry' };
-    }
-
-    session.locked = true;
-    return undefined;
+    return baseConfig;
   }
 
   return {
     invalidateCapabilityCache,
     warmModelInfo,
     warmConfiguredModels,
+    resolveConcreteEffort,
+    resolveStrongTarget: (session, rules, fallbackSelection) => resolveStrongTarget(session, rules, fallbackSelection),
+    reconcileMainAgent,
     onEnterNativePlan,
     onExitNativePlan,
     onNewUserTurnSync,
     onStepEndSync,
-    onTurnEndSync,
     routeSubagentCreated,
     restoreBaselineOnAgent,
     decideRequest,
-    decideErrorRecovery,
   };
 }

@@ -1,6 +1,6 @@
 /**
  * Host HTTP routes for live status polling, bidirectional native `/plan` toggling,
- * one-click session locking, health breaker reset, and dynamic DSH model discovery.
+ * session advisor toggle, one-click session locking, and dynamic DSH model discovery.
  *
  * @module dsh-plugin-orchestrator/routes
  */
@@ -78,9 +78,12 @@ export function mountOrchestratorRoutes(webServer, {
   getRules,
   getLlm,
   getLiveAgent,
+  getSubagentAvailable,
+  getSubagentModelSelectionEnabled,
   flushNow,
   onBeforeStatus,
   onSessionLock,
+  onSessionAdvise,
   onTogglePlanMode,
 }) {
   let cachedModels = [];
@@ -92,6 +95,23 @@ export function mountOrchestratorRoutes(webServer, {
     cachedModels = await discoverAvailableModels(getLlm?.());
     cachedModelsAt = now;
     return cachedModels;
+  }
+
+  function buildStatusSnapshot(sessionId, models) {
+    const snap = state.getStatusSnapshot(sessionId, getRules(), models);
+    if (snap.session && typeof getSubagentAvailable === 'function') {
+      const avail = getSubagentAvailable(snap.session.sessionId);
+      if (typeof avail === 'boolean') {
+        snap.session = { ...snap.session, subagentAvailable: avail };
+      }
+    }
+    if (typeof getSubagentModelSelectionEnabled === 'function') {
+      const enabled = getSubagentModelSelectionEnabled(snap.session?.sessionId ?? sessionId);
+      if (typeof enabled === 'boolean') {
+        snap.subagentModelSelectionEnabled = enabled;
+      }
+    }
+    return snap;
   }
 
   const disposers = [
@@ -116,7 +136,7 @@ export function mountOrchestratorRoutes(webServer, {
           const sessionId = parseUrl(req).searchParams.get('sessionId') ?? '';
           onBeforeStatus?.(sessionId);
           const models = await getCachedModels();
-          sendJson(res, 200, state.getStatusSnapshot(sessionId, getRules(), models));
+          sendJson(res, 200, buildStatusSnapshot(sessionId, models));
         } catch (error) {
           sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
         }
@@ -148,8 +168,44 @@ export function mountOrchestratorRoutes(webServer, {
           sendJson(res, 200, {
             ok: true,
             outcome: result.outcome,
-            ...state.getStatusSnapshot(sessionId, getRules(), await getCachedModels()),
+            ...buildStatusSnapshot(sessionId, await getCachedModels()),
           });
+        } catch (error) {
+          sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+        }
+      },
+    }),
+
+    webServer.register({
+      kind: 'exact',
+      path: '/orchestrator/session-advise',
+      handler: async (req, res) => {
+        if (req.method !== 'POST') {
+          res.writeHead(405, { allow: 'POST' });
+          res.end();
+          return;
+        }
+        try {
+          const body = await readJsonBody(req);
+          const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+          if (!sessionId) {
+            sendJson(res, 400, { error: 'sessionId is required' });
+            return;
+          }
+          const liveAgent = typeof getLiveAgent === 'function' ? getLiveAgent(sessionId) : undefined;
+          if (!liveAgent && !state.getSession(sessionId)) {
+            sendJson(res, 404, { error: `unknown session "${sessionId}"` });
+            return;
+          }
+          const rawEnabled = body?.enabled;
+          if (rawEnabled !== null && typeof rawEnabled !== 'boolean') {
+            sendJson(res, 400, { error: 'enabled must be a boolean or null' });
+            return;
+          }
+          state.setSessionAdvise(sessionId, rawEnabled);
+          onSessionAdvise?.(sessionId, rawEnabled);
+          flushNow?.();
+          sendJson(res, 200, buildStatusSnapshot(sessionId, await getCachedModels()));
         } catch (error) {
           sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
         }
@@ -172,8 +228,6 @@ export function mountOrchestratorRoutes(webServer, {
             sendJson(res, 400, { error: 'sessionId is required' });
             return;
           }
-          // Never mint a session record from a stray id (unknown hint, stale tab,
-          // subagent id passed as a session id): lock only what the host knows.
           const liveAgent = typeof getLiveAgent === 'function' ? getLiveAgent(sessionId) : undefined;
           if (!liveAgent && !state.getSession(sessionId)) {
             sendJson(res, 404, { error: `unknown session "${sessionId}"` });
@@ -183,25 +237,10 @@ export function mountOrchestratorRoutes(webServer, {
           state.setSessionLock(sessionId, locked);
           onSessionLock?.(sessionId, locked);
           flushNow?.();
-          sendJson(res, 200, state.getStatusSnapshot(sessionId, getRules(), await getCachedModels()));
+          sendJson(res, 200, buildStatusSnapshot(sessionId, await getCachedModels()));
         } catch (error) {
           sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
         }
-      },
-    }),
-
-    webServer.register({
-      kind: 'exact',
-      path: '/orchestrator/reset-health',
-      handler: async (req, res) => {
-        if (req.method !== 'POST') {
-          res.writeHead(405, { allow: 'POST' });
-          res.end();
-          return;
-        }
-        state.health.resetHealth();
-        flushNow?.();
-        sendJson(res, 200, { ok: true, modelHealth: state.health.getHealthSummary() });
       },
     }),
   ];

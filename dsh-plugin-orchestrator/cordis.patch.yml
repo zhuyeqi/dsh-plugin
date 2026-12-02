@@ -1,27 +1,23 @@
 # dsh-plugin-orchestrator cordis.patch.yml
 #
-# Lean DSH 0.2.x model/effort/health control-plane defaults:
-# - Deeply integrates with DSH native `/plan` (`planMode` + `plan/mode`)
-# - Deterministic effort scaling (`/plan` strong effort -> configured Executor effort -> +1 tier on tool error)
-# - Telemetry-driven Circuit Breaker & Self-Tuning fallback recovery
-# - Native subagent auto-routing (Explorer `off` for read-only, Executor for edits)
+# Unified DSH 0.2.x orchestration defaults:
+# - Deterministic `/plan` fusion: Strong Planner inside `/plan`, Executor outside `/plan`
+# - Optional Subagent-only Advisor escalation (Amp Oracle pattern)
+# - 3-tier Native Subagent auto-routing (Explorer / Executor / Strong Advisor)
 
 - insert:
     - id: orchestrator
       name: '@zhuyeqi/dsh-plugin-orchestrator'
       config:
         enabled: true
+        adviseEnabled: true
+        plannerProvider: ''
+        plannerModel: ''
+        plannerReasoningEffort: ''
         executorProvider: ''
         executorModel: ''
         executorReasoningEffort: auto-low
-        executorFallbacks: []
         explorerProvider: ''
         explorerModel: ''
         explorerReasoningEffort: off
-        plannerReasoningEffort: ''
-        adaptiveEffort: true
-        circuitBreaker: true
         routeSubagents: true
-        overrideExplicitSubagentModel: false
-        maxExecuteSteps: 10
-        maxConsecutiveErrors: 2

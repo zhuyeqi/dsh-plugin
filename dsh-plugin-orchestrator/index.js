@@ -1,11 +1,10 @@
 /**
- * dsh-plugin-orchestrator — lean model/effort/health control plane for DeepSeek Harness 0.2.x.
+ * dsh-plugin-orchestrator — unified orchestration control plane for DeepSeek Harness 0.2.x.
  *
- * Strictly zero overlap with DSH built-ins (0 custom tools, 0 tool guards, 0 prompt bloat):
- * - Native `/plan` fusion via `planMode` service & `plan/mode` events + pre-step `agent.model.select()`
- * - Step-level Adaptive Reasoning Effort (preserves KV Cache before switching models)
- * - Telemetry-driven Circuit Breaker + Self-Tuning fallback recovery
- * - Native Subagent auto-routing (Explorer / Executor)
+ * Focused capabilities:
+ * - Deterministic `/plan` fusion: Strong model inside `/plan`, Executor outside `/plan`
+ * - Optional Subagent-based Advisor escalation (Amp Oracle pattern) with consecutive-error nudge
+ * - 3-tier Native Subagent auto-routing (Explorer / Executor / Strong Advisor)
  *
  * @module dsh-plugin-orchestrator
  */
@@ -14,46 +13,42 @@ import z from '@deepseek-ai/schemastery';
 
 import { createOrchestratorState, resolveEffectiveRules } from './state.js';
 import { createStatePersistence, resolveDefaultStatePath } from './persistence.js';
-import { createRouter, SYNTHETIC_FALLBACK_PREFIX } from './router.js';
+import { createRouter } from './router.js';
+import { createAdviseController, isToolResultError } from './advise.js';
 import { mountOrchestratorRoutes } from './routes.js';
 
+export { isToolResultError };
 export const name = 'orchestrator';
 
 export const Config = z.object({
   enabled: z.boolean().default(true).volatile()
     .description('master switch; effective immediately (总开关，免重启)'),
+  adviseEnabled: z.boolean().default(true).volatile()
+    .description('enable senior advisor escalation via native subagent during Execute phase (启用强模型子代理顾问协作)'),
+
+  plannerProvider: z.string().default('').volatile()
+    .description('optional strong Planner/Advisor provider id; empty inherits session baseline (强模型 Provider，留空继承主模型)'),
+  plannerModel: z.string().default('').volatile()
+    .description('optional strong Planner/Advisor model id (强模型 ID，留空继承主模型)'),
+  plannerReasoningEffort: z.string().default('').volatile()
+    .description('optional override for Strong Planner/Advisor reasoning effort (强模型思考档位，留空默认 auto-high)'),
+
   executorProvider: z.string().default('').volatile()
-    .description('provider id for Execute phase & write subagents (执行模型 Provider)'),
+    .description('provider id for Execute phase & implementation subagents (执行模型 Provider)'),
   executorModel: z.string().default('').volatile()
     .description('model id for Execute phase (执行模型 ID)'),
   executorReasoningEffort: z.string().default('auto-low').volatile()
     .description('reasoning effort for Executor (执行模型思考档位)'),
-  executorFallbacks: z.array(z.string()).default([]).volatile()
-    .description('fallback targets as provider/model or provider/model@effort (降级备选模型列表)'),
 
   explorerProvider: z.string().default('').volatile()
-    .description('optional provider id for read-only subagents (探索模型 Provider，留空回退执行模型)'),
+    .description('optional provider id for read-only search subagents (探索模型 Provider，留空回退执行模型)'),
   explorerModel: z.string().default('').volatile()
-    .description('optional model id for read-only subagents (探索模型 ID)'),
+    .description('optional model id for read-only search subagents (探索模型 ID)'),
   explorerReasoningEffort: z.string().default('off').volatile()
     .description('reasoning effort for Explorer (探索模型思考档位)'),
 
-  plannerReasoningEffort: z.string().default('').volatile()
-    .description('optional override for Planner reasoning effort (强模型思考档位，留空沿用默认)'),
-  adaptiveEffort: z.boolean().default(true).volatile()
-    .description('prefer same-model step-level reasoning effort adjustments over cross-model switches (步级自适应思考)'),
-  circuitBreaker: z.boolean().default(true).volatile()
-    .description('automatically cooldown failing models and skip them during routing/fallback (模型健康熔断器)'),
-
   routeSubagents: z.boolean().default(true).volatile()
-    .description('automatically route native subagents to Explorer/Executor (自动优化原生 Subagent 选模)'),
-  overrideExplicitSubagentModel: z.boolean().default(false).volatile()
-    .description('override even when caller picked a specific subagent model (覆盖显式指定的子代理模型)'),
-
-  maxExecuteSteps: z.number().step(1).min(1).max(100).default(10).volatile()
-    .description('auto-escalate to Planner after N Executor steps (单轮执行步数检查点)'),
-  maxConsecutiveErrors: z.number().step(1).min(1).max(20).default(2).volatile()
-    .description('auto-escalate after N consecutive tool failures (连续工具报错升级阈值)'),
+    .description('guide main model via prompt to pick Explorer/Executor/Strong subagent tier (引导模型自主选择 Subagent 档位)'),
 });
 
 function liveRead(field, fallback) {
@@ -71,90 +66,29 @@ function liveRead(field, fallback) {
 function readRawRules(config) {
   return {
     enabled: liveRead(config?.enabled, true),
+    adviseEnabled: liveRead(config?.adviseEnabled, undefined),
+    defaultMode: liveRead(config?.defaultMode, undefined),
+    plannerProvider: liveRead(config?.plannerProvider, ''),
+    plannerModel: liveRead(config?.plannerModel, ''),
+    plannerReasoningEffort: liveRead(config?.plannerReasoningEffort, ''),
     executorProvider: liveRead(config?.executorProvider, ''),
     executorModel: liveRead(config?.executorModel, ''),
     executorReasoningEffort: liveRead(config?.executorReasoningEffort, 'auto-low'),
-    executorFallbacks: liveRead(config?.executorFallbacks, []),
     explorerProvider: liveRead(config?.explorerProvider, ''),
     explorerModel: liveRead(config?.explorerModel, ''),
     explorerReasoningEffort: liveRead(config?.explorerReasoningEffort, 'off'),
-    plannerReasoningEffort: liveRead(config?.plannerReasoningEffort, ''),
-    adaptiveEffort: liveRead(config?.adaptiveEffort, true),
-    circuitBreaker: liveRead(config?.circuitBreaker, true),
     routeSubagents: liveRead(config?.routeSubagents, true),
-    overrideExplicitSubagentModel: liveRead(config?.overrideExplicitSubagentModel, false),
-    maxExecuteSteps: liveRead(config?.maxExecuteSteps, 10),
-    maxConsecutiveErrors: liveRead(config?.maxConsecutiveErrors, 2),
   };
 }
 
-function extractUsageFields(usage) {
-  if (!usage || typeof usage !== 'object') return null;
-  const promptTokens = Number(usage.inputTokens ?? usage.promptTokens ?? 0) || 0;
-  const cachedTokens = Number(usage.cacheReadTokens ?? usage.cachedTokens ?? 0) || 0;
-  const outputTokens = Number(usage.outputTokens ?? 0) || 0;
-  const reasoningTokens = Number(usage.reasoningTokens ?? 0) || 0;
-  if (promptTokens === 0 && cachedTokens === 0 && outputTokens === 0 && reasoningTokens === 0) {
-    return null;
-  }
-  return { promptTokens, cachedTokens, outputTokens, reasoningTokens };
-}
-
 /**
- * Tool-result failures that encode a human or policy decision rather than a model
- * mistake: approval answers (`dsh-tools` writes `{name:'ApprovalError', code:'APPROVAL_*'}`
- * onto the durable event), caller cancellation (`AbortError` / `TOOL_ABORTED*`) and
- * sandbox/policy denials. Escalating effort or model cannot fix a "no".
+ * A prompt the human typed or attached. DSH stamps every such message with `source.kind: 'user'`
+ * whatever front-end submitted it; an attachments-only prompt carries no text but still opens a turn.
  */
-const HUMAN_DECISION_RESULT_CODES = new Set([
-  'APPROVAL_REJECTED',
-  'APPROVAL_CANCELLED',
-  'APPROVAL_UNAVAILABLE',
-  'SANDBOX_ESCALATION_REJECTED',
-  'SANDBOX_ESCALATION_CANCELLED',
-  'SANDBOX_ESCALATION_UNAVAILABLE',
-  'ABORTED',
-  'ABORTED_BEFORE_DISPATCH',
-  'FS_SANDBOX_DENIED',
-]);
-
-function isHumanDecisionResult(data) {
-  const error = data?.error;
-  if (!error || typeof error !== 'object') return false;
-  if (error.name === 'ApprovalError' || error.name === 'AbortError') return true;
-  return typeof error.code === 'string' && HUMAN_DECISION_RESULT_CODES.has(error.code);
-}
-
-export function isToolResultError(data) {
-  if (!data || typeof data !== 'object') return false;
-  if (isHumanDecisionResult(data)) return false;
-  if (data.error || data.isError || data.message?.isError) return true;
-  const block = Array.isArray(data.message?.content) ? data.message.content[0] : null;
-  return Boolean(block?.isError);
-}
-
-function extractPlainText(message) {
-  if (!message || typeof message !== 'object') return '';
-  if (typeof message.content === 'string') return message.content.trim();
-  if (!Array.isArray(message.content)) return '';
-  return message.content
-    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-    .map((b) => b.text.trim())
-    .filter(Boolean)
-    .join('\n')
-    .trim();
-}
-
 function isHumanUserMessage(message) {
-  if (!message || typeof message !== 'object') return false;
-  if (message.role !== 'user') return false;
+  if (!message || typeof message !== 'object' || message.role !== 'user') return false;
   const sourceKind = message.source?.kind;
-  if (sourceKind && sourceKind !== 'user') return false;
-  const text = extractPlainText(message);
-  if (text && text.startsWith(SYNTHETIC_FALLBACK_PREFIX)) {
-    return false;
-  }
-  return true;
+  return sourceKind === undefined || sourceKind === 'user';
 }
 
 /**
@@ -214,15 +148,92 @@ export function apply(ctx, config) {
     getTokenPressure,
   });
 
+  /**
+   * Routes each Session may name explicitly for a child, keyed by Session id.
+   * `null` caches "no policy recorded" (explicit selection is limited to the parent route);
+   * an array caches the exact allowlist. The durable policy event is appended once, when the
+   * Session is created, so one read per Session lifetime is enough.
+   */
+  const sessionSubagentRoutes = new Map();
+
+  function normalizeAllowedRoutes(list) {
+    if (!Array.isArray(list)) return null;
+    const routes = [];
+    for (const route of list) {
+      if (route && typeof route.provider === 'string' && route.provider
+        && typeof route.model === 'string' && route.model) {
+        routes.push({ provider: route.provider, model: route.model });
+      }
+    }
+    return routes.length > 0 ? routes : null;
+  }
+
+  /**
+   * Read the Session's durable `subagent/model-selection-policy` — the same log-only event
+   * `@deepseek-ai/dsh-tool-subagent` folds to authorize explicit child routes. That package keeps
+   * the reader private, so this scans the Session's own log (the one authoritative copy) rather
+   * than asking a service that exposes no allowlist accessor.
+   *
+   * @returns the exact allowed routes, or `undefined` when the Session has no policy.
+   */
+  function readSessionSubagentRoutes(agent) {
+    const sessionId = agent?.id;
+    if (!sessionId) return undefined;
+    if (sessionSubagentRoutes.has(sessionId)) {
+      const cached = sessionSubagentRoutes.get(sessionId);
+      return cached === null ? undefined : cached;
+    }
+
+    let routes = null;
+    try {
+      const session = agent?.session;
+      if (session && typeof session.ownEvents === 'function') {
+        const events = session.ownEvents();
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+          if (events[i]?.type === 'subagent/model-selection-policy') {
+            routes = normalizeAllowedRoutes(events[i].data?.allowedModels);
+            break;
+          }
+        }
+      } else if (session && typeof session.eventAt === 'function' && typeof session.seq === 'number') {
+        for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+          const event = session.eventAt(seq);
+          if (event?.type === 'subagent/model-selection-policy') {
+            routes = normalizeAllowedRoutes(event.data?.allowedModels);
+            break;
+          }
+        }
+      }
+    } catch {
+      // An unreadable log leaves the policy unknown, which must stay restrictive.
+      routes = null;
+    }
+
+    sessionSubagentRoutes.set(sessionId, routes);
+    return routes === null ? undefined : routes;
+  }
+
+  const advise = createAdviseController({
+    state,
+    getRules,
+    getTools: () => ctx.get('tools'),
+    getSubagents: () => ctx.get('subagents'),
+    getSubagentAllowedRoutes: readSessionSubagentRoutes,
+    resolveConcreteEffort: router.resolveConcreteEffort,
+  });
+
+  /**
+   * The plan mode DSH has committed. `planMode.get()` also reports a selection the user queued while
+   * a turn was open (`pending`); DSH logs it at the next pre-step, and that `plan/mode` event switches
+   * the model. Acting on the pending value asserted a plan the user could still cancel without any
+   * event, which left the session on the Strong model outside `/plan`.
+   */
   function readNativePlanMode(agent) {
     try {
       const pm = ctx.get('planMode');
       if (pm && typeof pm.get === 'function' && agent) {
         const res = pm.get(agent);
-        if (res && typeof res === 'object') {
-          if (typeof res.pending === 'boolean') return res.pending;
-          if (typeof res.active === 'boolean') return res.active;
-        }
+        if (res && typeof res === 'object' && typeof res.active === 'boolean') return res.active;
       }
     } catch {
       // planMode service not installed or session unavailable
@@ -256,40 +267,75 @@ export function apply(ctx, config) {
     warmNow();
   });
 
+  ctx.inject(['tools', 'systemPrompt'], (toolCtx) => {
+    toolCtx.effect(
+      () => toolCtx.systemPrompt.section({
+        name: 'orchestrator:advise-guidance',
+        order: 550,
+        text: (asmCtx) => advise.renderSection(asmCtx?.agent, asmCtx),
+      }),
+      'orchestrator: advise prompt',
+    );
+    toolCtx.on(
+      'tools/post-execute',
+      (exec, result, next) => advise.onPostExecute(exec, result, next),
+      { global: true },
+    );
+  });
+
   ctx.on('settings/document-updated', (ns) => {
     if (ns !== settingsNs) return;
     router.invalidateCapabilityCache();
     const r = getRules();
     const agents = listLiveAgents();
     void router.warmConfiguredModels(r, agents).then(() => {
-      if (!r.enabled) {
-        for (const agent of agents) {
+      for (const agent of agents) {
+        if (!r.enabled) {
           router.restoreBaselineOnAgent(agent);
+        } else if (agent?.session?.header?.origin !== 'subagent') {
+          router.reconcileMainAgent({
+            agent,
+            nativePlanActive: readNativePlanMode(agent),
+            reason: 'settings:updated',
+          });
         }
       }
+    }).catch((error) => {
+      ctx.logger.warn(
+        `orchestrator: settings reconcile failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
     });
     ctx.logger.info(
-      `orchestrator: settings updated (enabled=${r.enabled}, executor=${r.executorProvider || '?'}/${r.executorModel || '?'})`,
+      `orchestrator: settings updated (enabled=${r.enabled}, advise=${r.adviseEnabled}, executor=${r.executorProvider || '?'}/${r.executorModel || '?'})`,
     );
   });
 
+  // `agent/created` is dispatched serially and a rejecting listener fails the creation itself, so a
+  // routing fault must never escape this handler.
   ctx.on(
     'agent/created',
     async (payload) => {
       const rules = getRules();
       const agent = payload?.agent;
       if (!agent?.id) return;
-      await router.warmConfiguredModels(rules, [agent]);
-      if (!rules.enabled) return;
-      if (agent?.session?.header?.origin === 'subagent') {
-        await router.routeSubagentCreated({ agent });
-      } else {
-        const nativeActive = readNativePlanMode(agent);
-        if (nativeActive) {
-          router.onEnterNativePlan({ agent, reason: 'native-plan:created' });
-        } else {
+      try {
+        await router.warmConfiguredModels(rules, [agent]);
+        if (!rules.enabled) return;
+        if (agent?.session?.header?.origin === 'subagent') {
           await router.routeSubagentCreated({ agent });
+        } else {
+          const nativeActive = readNativePlanMode(agent);
+          router.reconcileMainAgent({
+            agent,
+            nativePlanActive: nativeActive,
+            reason: nativeActive ? 'native-plan:created' : 'created:execute',
+            action: nativeActive ? 'native-plan-enter' : 'execute-switch',
+          });
         }
+      } catch (error) {
+        ctx.logger.warn(
+          `orchestrator: agent/created routing failed for ${agent.id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
     },
     { global: true },
@@ -319,7 +365,6 @@ export function apply(ctx, config) {
       const session = state.getOrCreateSession(agent.id, {
         origin: agent.session?.header?.origin,
         parentSession: agent.session?.header?.parentSession,
-        agentPreset: agent.session?.header?.agentPreset ?? agent.options?.agentPreset,
       });
       session._lastClaimedTurn = payload?.turn ?? '__claimed__';
       router.onNewUserTurnSync({
@@ -331,7 +376,9 @@ export function apply(ctx, config) {
     { global: true },
   );
 
-  // Fallback turn entry for runtimes that emit `agent/pre-step` without `agent/inbox/claimed`.
+  // Turn entry for a runtime that opens a turn without `agent/inbox/claimed`. It runs after the loop
+  // captured this step's model selection, so a switch here only lands from the next step; what it can
+  // still do for this step is open the turn (per-turn counters).
   ctx.on(
     'agent/pre-step',
     async (payload, next) => {
@@ -344,13 +391,20 @@ export function apply(ctx, config) {
         if (session?._lastClaimedTurn !== turnKey) {
           const humanMessages = messages.filter(isHumanUserMessage);
           if (humanMessages.length > 0) {
-            router.onNewUserTurnSync({
-              agent,
-              messages: humanMessages,
-              nativePlanActive: readNativePlanMode(agent),
-            });
-            const updated = state.getSession(agent.id);
-            if (updated) updated._lastClaimedTurn = turnKey;
+            // A throw here would fail the step, so a routing fault is only logged.
+            try {
+              router.onNewUserTurnSync({
+                agent,
+                messages: humanMessages,
+                nativePlanActive: readNativePlanMode(agent),
+              });
+              const updated = state.getSession(agent.id);
+              if (updated) updated._lastClaimedTurn = turnKey;
+            } catch (error) {
+              ctx.logger.warn(
+                `orchestrator: pre-step turn entry failed for ${agent.id}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
           }
         }
       }
@@ -365,62 +419,15 @@ export function apply(ctx, config) {
       const baseConfig = await next();
       return router.decideRequest({
         agent: payload.agent,
-        turn: payload.turn,
-        step: payload.step,
         baseConfig,
       });
     },
     { global: true },
   );
 
-  ctx.on(
-    'agent/request-error',
-    async (payload, next) => {
-      const downstream = await next();
-      if (downstream?.kind === 'retry') return downstream;
-      const recovery = router.decideErrorRecovery({
-        agent: payload.agent,
-        turn: payload.turn,
-        step: payload.step,
-        failure: payload.failure,
-      });
-      if (recovery?.kind === 'retry') return recovery;
-      return downstream;
-    },
-    { global: true },
-  );
-
-  const recordedUsageSteps = new Set();
-
-  function recordStepTelemetry(sessionId, turn, step, usage, provider, model, latencyMs) {
-    const key = `${sessionId}:${turn ?? '?'}:${step ?? '?'}`;
-    if (recordedUsageSteps.has(key)) return;
-    recordedUsageSteps.add(key);
-    if (recordedUsageSteps.size > 500) {
-      const first = recordedUsageSteps.values().next().value;
-      recordedUsageSteps.delete(first);
-    }
-    if (provider && model) {
-      state.health.recordSuccess(`${provider}/${model}`, {
-        latencyMs,
-        inputTokens: usage?.promptTokens ?? 0,
-        cachedTokens: usage?.cachedTokens ?? 0,
-      });
-    }
-  }
-
   /**
-   * `Session.append()` publishes `session/event` while the store holds its
-   * reentrancy guard (`entry.appending === true`), so `agent.model.select()` —
-   * which appends `model/selection` — throws "session append cannot reenter"
-   * when called from a listener. Defer the transition to a microtask, i.e. the
-   * moment the append returns.
-   *
-   * The agent loop reads `model.current()` synchronously at the top of the next
-   * `preStep()`, before its first await, so a mid-turn transition lands one step
-   * later than `onStepEndSync` was originally written for. End-of-turn steps and
-   * native `/plan` boundaries (appended from `agent/pre-step`) already behave
-   * that way in DSH; closing the gap needs an upstream hook.
+   * `Session.append()` publishes `session/event` while holding its reentrancy guard,
+   * so `agent.model.select()` (which appends `model/selection`) must run in a microtask.
    */
   const pendingTransitions = new Map();
 
@@ -442,8 +449,6 @@ export function apply(ctx, config) {
         }
       });
     }
-    // Same kind again before the checkpoint (e.g. `/plan on` then `/plan off` in
-    // one burst): keep only the latest job, since each re-reads live state.
     jobs.set(kind, run);
   }
 
@@ -455,15 +460,35 @@ export function apply(ctx, config) {
       const rules = getRules();
       const session = state.getSession(sessionId);
 
-      // Sync with DSH native `/plan` (`plan/mode` event). Deferred: the event is
-      // published inside `Session.append()`, where `agent.model.select()` would
-      // re-enter the store and throw.
+      // A read may land while the Session is still being created, before the host appended its
+      // policy; drop the cached answer so the next read sees the recorded allowlist.
+      if (event.type === 'subagent/model-selection-policy') {
+        sessionSubagentRoutes.delete(sessionId);
+        return;
+      }
+
+      if (event.type === 'agent-preset/selected') {
+        const presetId = typeof event.data?.agentPreset === 'string' ? event.data.agentPreset.trim() : '';
+        if (!presetId || session?.isSubagent) return;
+        deferTransition(sessionId, 'agent-preset', () => {
+          const current = state.getSession(sessionId);
+          if (current?.isSubagent) return;
+          state.setSessionPreset(sessionId, presetId);
+          const liveAgent = getLiveAgent(sessionId);
+          if (liveAgent && getRules().enabled) {
+            router.reconcileMainAgent({
+              agent: liveAgent,
+              nativePlanActive: readNativePlanMode(liveAgent),
+              reason: 'preset:selected',
+            });
+          }
+        });
+        return;
+      }
+
       if (event.type === 'plan/mode') {
         const active = event.data?.active === true;
         if (session?.isSubagent) return;
-        // Snapshot the transition here: a /status reconcile may already have
-        // mirrored `planMode` by the time the microtask runs, and re-reading it
-        // would then swallow the executor switch.
         const prevActive = session?.nativePlanActive === true;
         const wasPlanPhase = session?.phase === 'plan';
         deferTransition(sessionId, 'plan-mode', () => {
@@ -488,31 +513,17 @@ export function apply(ctx, config) {
         return;
       }
 
-      // Track manual UI model switches so Planner baseline stays accurate
       if (event.type === 'model/selection') {
         const d = event.data;
         if (d?.provider && d?.model && session && !session._applyingModelSelect && !session.isSubagent) {
-          session.baselineTarget = {
-            provider: d.provider,
-            model: d.model,
-            ...(d.reasoningEffort ? { reasoningEffort: d.reasoningEffort } : {}),
-          };
+          state.setBaselineTarget(sessionId, d);
           void router.warmModelInfo(d.provider, d.model);
         }
         return;
       }
 
-      if (event.type === 'tool/result') {
-        if (!rules.enabled) return;
-        state.recordToolOutcome(sessionId, isToolResultError(event.data));
-        return;
-      }
-
-      // Step-end transitions run right after this append publishes (microtask).
       if (event.type === 'step/end') {
         if (!rules.enabled || !session || session.isSubagent || session.locked) return;
-        const turn = typeof event.data?.turn === 'number' ? event.data.turn : undefined;
-        if (turn !== undefined) session.lastTurn = turn;
         deferTransition(sessionId, 'step-end', () => {
           const current = state.getSession(sessionId);
           const currentRules = getRules();
@@ -521,46 +532,9 @@ export function apply(ctx, config) {
           if (!liveAgent) return;
           router.onStepEndSync({
             agent: liveAgent,
-            turn,
             nextNativePlanActive: readNativePlanMode(liveAgent),
           });
         });
-        return;
-      }
-
-      if (event.type === 'turn/end') {
-        const turn = typeof event.data?.turn === 'number' ? event.data.turn : undefined;
-        if (turn !== undefined && session) session.lastTurn = turn;
-        if (rules.enabled) {
-          router.onTurnEndSync({
-            sessionId,
-            reasonKind: event.data?.reason?.kind,
-            turn,
-          });
-        }
-        return;
-      }
-
-      if (event.type === 'assistant/chunk' && event.data?.chunk?.type === 'usage') {
-        const usage = extractUsageFields(event.data.chunk.usage);
-        if (!usage) return;
-        const provider = session?.activeTarget?.provider || '';
-        const model = session?.activeTarget?.model || '';
-        const latencyMs = session?.stepStartedAt > 0 ? Math.max(0, Date.now() - session.stepStartedAt) : 0;
-        recordStepTelemetry(sessionId, event.data.turn, event.data.step, usage, provider, model, latencyMs);
-        return;
-      }
-
-      if (event.type === 'assistant/message') {
-        if (session) session.fallbackAttemptsThisTurn = 0;
-        const usage = extractUsageFields(event.data?.usage);
-        const msg = event.data?.message;
-        const provider = msg?.source?.provider || session?.activeTarget?.provider || '';
-        const model = msg?.source?.model || session?.activeTarget?.model || '';
-        const latencyMs = session?.stepStartedAt > 0 ? Math.max(0, Date.now() - session.stepStartedAt) : 0;
-        if (usage || (provider && model)) {
-          recordStepTelemetry(sessionId, event.data.turn, event.data.step, usage, provider, model, latencyMs);
-        }
       }
     },
     { global: true },
@@ -569,7 +543,10 @@ export function apply(ctx, config) {
   ctx.on(
     'agent/disposed',
     (payload) => {
-      if (payload?.agent?.id) state.disposeSession(payload.agent.id);
+      if (payload?.agent?.id) {
+        sessionSubagentRoutes.delete(payload.agent.id);
+        state.disposeSession(payload.agent.id);
+      }
     },
     { global: true },
   );
@@ -589,13 +566,43 @@ export function apply(ctx, config) {
         getRules,
         getLlm: () => ctx.get('llm'),
         getLiveAgent,
+        getSubagentAvailable: (sessionId) => {
+          const liveAgent = getLiveAgent(sessionId);
+          if (!liveAgent) return null;
+          return advise.isAdvisorAvailable(liveAgent);
+        },
+        getSubagentModelSelectionEnabled: (sessionId) => {
+          const liveAgent = getLiveAgent(sessionId);
+          if (!liveAgent) return null;
+          return Array.isArray(readSessionSubagentRoutes(liveAgent));
+        },
         flushNow: () => persistence.flushSync(() => state.serialize()),
         onBeforeStatus: (sessionId) => reconcileNativePlan(sessionId),
         onSessionLock: (sessionId, locked) => {
           reconcileNativePlan(sessionId);
+          const liveAgent = getLiveAgent(sessionId);
+          if (!liveAgent) return;
           if (locked) {
-            const liveAgent = getLiveAgent(sessionId);
-            if (liveAgent) router.restoreBaselineOnAgent(liveAgent);
+            router.restoreBaselineOnAgent(liveAgent);
+          } else {
+            router.reconcileMainAgent({
+              agent: liveAgent,
+              nativePlanActive: readNativePlanMode(liveAgent),
+              reason: 'unlock:reconcile',
+            });
+          }
+        },
+        onSessionAdvise: (sessionId, enabled) => {
+          const liveAgent = getLiveAgent(sessionId);
+          if (!liveAgent) return;
+          const rules = getRules();
+          if (rules.enabled) {
+            router.reconcileMainAgent({
+              agent: liveAgent,
+              nativePlanActive: readNativePlanMode(liveAgent),
+              reason: `advise:${enabled === null ? (rules.adviseEnabled ? 'on' : 'off') : (enabled ? 'on' : 'off')}`,
+              action: 'advise-toggle',
+            });
           }
         },
         onTogglePlanMode: (sessionId, active) => {
@@ -609,6 +616,7 @@ export function apply(ctx, config) {
           const rules = getRules();
           const sess = state.getSession(sessionId);
           if (outcome === 'committed' || outcome === 'noop') {
+            pendingTransitions.get(sessionId)?.delete('plan-mode');
             if (desired && sess?.nativePlanActive !== true) {
               if (rules.enabled) router.onEnterNativePlan({ agent: liveAgent, reason: 'native-plan:dock-toggle' });
               else state.enterNativePlan(sessionId, 'native-plan:dock-toggle');
@@ -632,7 +640,7 @@ export function apply(ctx, config) {
   warmNow();
   const initial = getRules();
   ctx.logger.info(
-    `orchestrator: active (enabled=${initial.enabled}, adaptiveEffort=${initial.adaptiveEffort}, `
-    + `circuitBreaker=${initial.circuitBreaker}, executor=${initial.executorProvider || 'unset'}/${initial.executorModel || 'unset'})`,
+    `orchestrator: active (enabled=${initial.enabled}, advise=${initial.adviseEnabled}, `
+    + `executor=${initial.executorProvider || 'unset'}/${initial.executorModel || 'unset'})`,
   );
 }

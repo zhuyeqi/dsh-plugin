@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "模型编排器",
-    "description": "双向联动 DSH 原生计划模式，Approve 后确定性切换 Executor，结合报错自愈、遥测熔断与原生 Subagent 自动选模。"
+    "description": "统一多模型编排：/plan 规划期用强模型、执行期切 Executor，配合可选的强模型原生 Subagent 顾问协作与三级 Subagent 自动选模。"
   }
 }

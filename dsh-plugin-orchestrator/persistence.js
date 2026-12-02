@@ -9,11 +9,24 @@
  */
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-export const STATE_SCHEMA_VERSION = 3;
+export const STATE_SCHEMA_VERSION = 5;
+
+/**
+ * Snapshot identity that ignores the wall-clock stamp. `savedAt` changes on every serialize, so
+ * comparing full JSON would never recognize a redundant flush; every other field only moves when
+ * the orchestrator state actually changed.
+ */
+function comparableState(data) {
+  try {
+    return JSON.stringify({ ...data, savedAt: 0 });
+  } catch {
+    return null;
+  }
+}
 
 /** Resolve default persistent state path matching DSH's ~/.dsh/storages convention. */
 export function resolveDefaultStatePath() {
@@ -34,13 +47,18 @@ export function createStatePersistence({ filePath = resolveDefaultStatePath(), d
   let writing = false;
   let dirtyDuringWrite = false;
   let disposed = false;
+  /** Serialized state that already reached the file, so a redundant flush becomes a no-op. */
+  let lastWrittenState = null;
+  let writes = 0;
+  /** Bumped by every synchronous flush, so an async write that started earlier knows it went stale. */
+  let syncGeneration = 0;
 
   function loadSync() {
     try {
       const raw = readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(raw);
       const version = parsed?.schemaVersion;
-      if (!parsed || typeof parsed !== 'object' || (version !== 1 && version !== 2 && version !== STATE_SCHEMA_VERSION)) {
+      if (!parsed || typeof parsed !== 'object' || !Number.isInteger(version) || version < 1 || version > STATE_SCHEMA_VERSION) {
         logger?.warn?.(`orchestrator: ignoring incompatible persisted state at ${filePath}`);
         return null;
       }
@@ -59,15 +77,29 @@ export function createStatePersistence({ filePath = resolveDefaultStatePath(), d
       return;
     }
     writing = true;
+    let tmp = '';
     try {
+      const generation = syncGeneration;
       const data = getSnapshot();
+      const stateKey = comparableState(data);
+      // `session/flush` fires often; skip a write whose state is already on disk.
+      if (stateKey !== null && stateKey === lastWrittenState) return;
       const json = JSON.stringify(data);
       const dir = dirname(filePath);
-      const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+      tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
       await mkdir(dir, { recursive: true, mode: 0o700 });
       await writeFile(tmp, json, { encoding: 'utf8', mode: 0o600 });
+      // A flushSync that landed while this write was in flight carries newer state; let it win.
+      if (generation !== syncGeneration) {
+        await unlink(tmp).catch(() => {});
+        return;
+      }
       await rename(tmp, filePath);
+      tmp = '';
+      lastWrittenState = stateKey;
+      writes += 1;
     } catch (error) {
+      if (tmp) await unlink(tmp).catch(() => {});
       logger?.warn?.(`orchestrator: failed to persist state: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       writing = false;
@@ -95,12 +127,19 @@ export function createStatePersistence({ filePath = resolveDefaultStatePath(), d
     }
     try {
       const data = getSnapshot();
+      const stateKey = comparableState(data);
+      // An in-flight async write must still see a newer generation; otherwise an unchanged state
+      // is already durable and the synchronous rewrite buys nothing.
+      if (!writing && stateKey !== null && stateKey === lastWrittenState) return;
       const json = JSON.stringify(data);
+      syncGeneration += 1;
       const dir = dirname(filePath);
       const tmp = `${filePath}.tmp.${process.pid}.sync`;
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeFileSync(tmp, json, { encoding: 'utf8', mode: 0o600 });
       renameSync(tmp, filePath);
+      lastWrittenState = stateKey;
+      writes += 1;
     } catch (error) {
       logger?.warn?.(`orchestrator: sync flush failed: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -118,5 +157,9 @@ export function createStatePersistence({ filePath = resolveDefaultStatePath(), d
     scheduleSave,
     flushSync,
     dispose,
+    /** Number of state files actually written (a redundant flush does not count). */
+    get writeCount() {
+      return writes;
+    },
   };
 }

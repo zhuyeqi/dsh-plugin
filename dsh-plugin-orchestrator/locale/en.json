@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Model Orchestrator",
-    "description": "Bidirectional DSH native /plan fusion with deterministic Executor switching, error effort scaling, telemetry circuit breaking, and native subagent routing."
+    "description": "Unified multi-model orchestration: Strong model in /plan, Executor outside /plan, optional Strong native subagent advisor escalation, and 3-tier subagent routing."
   }
 }

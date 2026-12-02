@@ -1,9 +1,10 @@
 /**
  * Browser half of dsh-plugin-orchestrator (zero internal @deepseek-ai/* UI imports):
- *   1. `conversation.composer.dock` — single-row compact bar with clickable native `/plan`
- *      toggle pill, active model/effort, tripped-breaker indicator, and compact lock button.
- *   2. `settings.section` — model role pickers, per-fallback effort manager, 4 core switches,
- *      safety-net thresholds, persisted Circuit Breaker health ledger, and routing traces.
+ *   1. `conversation.composer.dock` — single-row compact bar with one-click
+ *      session advisor toggle (`● Advise` / `○ Advise`), clickable native `/plan`
+ *      toggle pill, active model/effort, and compact lock button.
+ *   2. `settings.section` — 3-role model pickers (optional Strong Planner/Advisor,
+ *      Executor, optional Explorer), core/advisor/subagent switches, and recent routing traces.
  */
 window.__ModuleLoader__.load({
   id: '@zhuyeqi/dsh-plugin-orchestrator',
@@ -15,57 +16,57 @@ window.__ModuleLoader__.load({
     const POLL_MS = 2500;
     const EFFORT_OPTIONS = ['', 'off', 'auto-low', 'auto-balanced', 'auto-high', 'auto-max', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
     const PLANNER_EFFORT_OPTIONS = ['', 'auto-max', 'auto-high', 'auto-balanced', 'auto-low', 'off'];
-    const FALLBACK_EFFORT_OPTIONS = ['', 'off', 'auto-low', 'auto-balanced', 'auto-high', 'auto-max', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
     const DICTS = {
       zh: {
         nav: '模型编排',
         title: '模型编排器',
-        intro: '双向联动 DSH 原生「计划」模式：进入 /plan 自动用强模型规划，Approve 后确定性切换至 Executor 执行，出错自动升档或熔断降级。',
+        intro: '统一多模型编排：/plan 规划期用强模型、执行期确定性切 Executor，配合可选的强模型子代理顾问协作与三级原生 Subagent 自动选模。',
         statusRunning: '运行中',
         statusUnconfigured: '待选执行模型',
         statusDisabled: '已停用',
-        healthAllOk: '节点正常',
-        healthOpenBadge: '{n} 熔断',
+        dockAdviseOn: '● 顾问',
+        dockAdviseOff: '○ 顾问',
+        dockAdviseUnavailable: '○ 顾问(无subagent)',
+        dockAdviseTitle: '点击切换当前会话的强模型子代理顾问协作',
+        dockAdviseUnavailableTitle: '顾问开关已开，但当前预设未启用支持显式选模的 subagent 工具，或当前会话白名单未放行强模型路由，顾问提示词未注入（点击仍可切换开关）',
         dockPlanActive: '● 计划',
         dockPlanIdle: '○ 计划',
         dockExecute: '● 执行',
-        dockEscalated: '● 升级',
         dockLocked: '● 已锁',
         dockDisabled: '编排已关',
+        dockUnsupportedPreset: '当前模式不支持编排',
         dockPlanTitle: '点击一键切换 DSH 原生计划模式',
-        dockBreakerWarn: '● {n} 熔断',
         dockLockShort: '锁',
         dockUnlockShort: '解',
         dockLockTitle: '锁定强模型（暂停自动切模）',
         dockUnlockTitle: '恢复模型编排',
-        dockSessionUnknown: '会话未就绪，无法锁定',
-        resetHealth: '重置熔断',
-        cardCoreTitle: '核心控制开关',
+        dockSessionUnknown: '会话未就绪，无法操作',
+        cardCoreTitle: '核心开关与 Subagent 路由',
         enabled: '启用智能编排',
-        enabledDesc: '联动原生 /plan、原生 Subagent 自动选模、报错自愈与熔断降级。',
-        adaptiveEffort: '确定性报错升档自愈',
-        adaptiveEffortDesc: '/plan 内用强档；工具首次报错时原地升一档思考自愈，连续报错则切回强模型。',
-        circuitBreaker: '基于历史遥测的健康熔断器',
-        circuitBreakerDesc: '节点连续限流/超时自动冷却跳过，优先路由健康备选，冷却后单探针自动恢复。',
-        routeSubagents: '自动优化原生 Subagent 选模',
-        routeSubagentsDesc: '自动识别只读探索与读写型原生子代理，分别分流到 Explorer 与 Executor。',
-        cardModelsTitle: '模型角色与降级链',
-        flowPlanner: 'Planner · 原生 /plan',
-        flowExecutor: 'Executor · Approve 后确定性切换',
-        flowExplorer: 'Explorer · 原生只读 Subagent',
+        enabledDesc: '联动原生 /plan、执行期自动切 Executor、强模型子代理顾问协作与 3 级 Subagent 自动选模。',
+        adviseEnabled: '启用顾问协作（Strong Subagent）',
+        adviseEnabledDesc: '执行期遇到卡点、高风险权衡或连续报错时，引导 Executor 派发强模型原生 Subagent 独立排查；/plan 阶段自动隐藏。',
+        routeSubagents: '引导模型自主选择 Subagent 档位（三级路由）',
+        routeSubagentsDesc: '通过系统提示词向主模型提供 Explorer / Executor / Strong 三档路由表，由模型按子任务自主选模（需在 DSH 开启子代理选模白名单）。',
+        routeSubagentsAllowlistHint: '提示：当前会话未记录子代理选模授权，主模型暂时无法在 subagent 工具中跨模型切换；在 DSH「子代理模型选择」放行后新开会话即可生效。',
+        cardModelsTitle: '三角色模型配置',
+        flowPlanner: 'Strong · /plan 规划 & 顾问/审查子代理',
+        flowExecutor: 'Executor · 默认执行 & 读写子代理',
+        flowExplorer: 'Explorer · 只读检索子代理',
+        plannerLabel: 'Strong 强模型（可选 · Planner / Advisor）',
+        plannerHint: '用于 /plan 规划与审查/排障/顾问子代理；留空则自动继承会话初始选定的主模型。',
+        plannerInheritEmpty: '自动沿用会话初始主模型（推荐）',
         executorLabel: 'Executor 执行模型',
-        executorHint: '在 /plan 批准执行时确定性切换为此模型，并负责读写型原生 Subagent。',
-        executorUnset: '未配置（仅使用主模型与报错升档）',
+        executorHint: '在非 /plan 阶段确定性接管主循环执行，并作为常规编码子代理的默认档位。',
+        executorUnset: '未配置（仅使用主模型，不自动切换 Executor）',
         explorerLabel: 'Explorer 探索模型（可选）',
-        explorerHint: '专供只读/调研型原生 Subagent；跟随默认时自动复用 Executor。',
+        explorerHint: '专供只读检索/调研类子代理（由主模型按提示词自主选用）；跟随默认时复用 Executor。',
         explorerFollow: '跟随 Executor（默认）',
-        plannerEffortLabel: 'Planner 思考档位',
-        plannerEffortHint: '留空默认沿用对话栏自选并在 /plan 时采用 auto-high；自适应档位自动匹配各模型上限。',
+        plannerEffortLabel: 'Strong 思考档位',
         effortLabel: '思考档位',
         effortDefault: '沿用默认',
-        effortFollowExec: '跟随 Executor 默认',
-        effortPlannerInherit: '沿用当前模型 / 对话栏自选（推荐）',
+        effortPlannerInherit: '默认 (auto-high / 继承)',
         effortAutoMax: '自适应最高 (auto-max)',
         effortAutoHigh: '自适应高档 (auto-high)',
         effortAutoBalanced: '自适应适中 (auto-balanced)',
@@ -82,27 +83,7 @@ window.__ModuleLoader__.load({
         providerId: 'Provider ID',
         modelId: '模型 ID',
         multimodalTag: '图',
-        fallbacksLabel: '降级备选链（主执行模型限流或超时时跳过熔断节点依次切换）',
-        fallbacksEmpty: '未添加备选（失败且同模重试耗尽时将直接回退主强模型）',
-        fallbackEffortLabel: '备选模型思考档位',
-        addFallback: '+ 添加备选模型…',
-        moveUp: '上移',
-        moveDown: '下移',
-        remove: '移除',
-        advTitle: '安全网阈值与实时健康账本',
-        advSub: '最大执行步数 · 连续报错升级 · 各模型实时熔断与返工遥测',
-        advThresholds: '安全网与 Subagent 覆盖',
-        advHealth: '实时模型健康账本（持久化保存）',
-        noHealthData: '暂无模型调用遥测数据',
-        overrideExplicitSubagentModel: '覆盖显式指定的 Subagent 模型',
-        overrideExplicitDesc: '关闭时保留调用方单独指定的子代理模型。',
-        maxExecuteSteps: '单轮最大执行步数',
-        maxConsecutiveErrors: '连续工具报错升级阈值',
-        healthClosed: '健康',
-        healthOpen: '熔断冷却',
-        healthHalfOpen: '半开探测',
-        healthStats: '延迟 {lat} · 缓存 {hit} · 返工 {rework}',
-        tracesTitle: '最近路由决策',
+        tracesTitle: '最近编排轨迹',
         noTraces: '暂无路由记录（发送对话消息后自动记录）',
         overridden: '已自定义',
         reset: '恢复默认',
@@ -113,67 +94,79 @@ window.__ModuleLoader__.load({
         readOnly: '本部署的设置为只读。',
         reasonUnconfigured: '未设 Executor · 保持主模型',
         reasonDisabled: '编排器已停用',
-        reasonLocked: '当前会话已锁定强模型',
-        reasonPlanEnter: '进入原生 /plan · 强模型规划',
-        reasonPlanTurn: '原生 /plan 会话 · 强模型',
-        reasonPlanApproved: '/plan 已批准 · 切换至 Executor',
+        reasonLocked: '当前会话已锁定主模型',
+        reasonUnsupportedPreset: '当前模式不支持编排 · 保持原模型',
+        reasonPlanEnter: '进入原生 /plan · 切换 Strong 强模型',
+        reasonPlanCreated: '会话启动于 /plan · Strong 强模型',
+        reasonPlanTurn: '原生 /plan 会话 · Strong 强模型',
+        reasonPlanApproved: '/plan 已退出 · 切换至 Executor',
+        reasonTurnExec: '执行阶段 · 保持 Executor',
+        reasonCreatedExec: '会话启动 · 切换至 Executor',
         reasonDockToggle: 'Dock 一键切换原生 /plan',
-        reasonAdaptiveUp: '首次报错 · 同模升一档思考自愈',
-        reasonSubExplorer: '只读原生 Subagent → Explorer',
-        reasonSubExecutor: '读写原生 Subagent → Executor',
-        reasonSubPreserve: '保留显式指定的 Subagent 模型',
-        reasonCheckpoint: '达最大执行步数 · 回强模型复盘',
-        reasonCapImage: '含图片且备选不支持 → 留守主模',
-        reasonCapWindow: '上下文超备选窗口 → 留守主模',
+        reasonSettingsUpdated: '配置已更新 · 重新对齐模型',
+        reasonPresetSelected: '切换预设 · 重新对齐模型',
+        reasonUnlockReconcile: '已解除锁模 · 恢复编排',
+        reasonRestoreBaseline: '已恢复会话原模型',
+        reasonAdviseOn: '会话顾问协作已开启',
+        reasonAdviseOff: '会话顾问协作已关闭',
+        reasonSubExplorer: 'Subagent 选用 Explorer',
+        reasonSubExecutor: 'Subagent 选用 Executor',
+        reasonSubAdvisor: 'Subagent 选用 Strong 强模型',
+        reasonSubPreserve: 'Subagent 显式指定模型',
+        reasonSubInherit: 'Subagent 继承父代理模型',
+        reasonSubRoutingDisabled: 'Subagent 路由已关 · 保持原模型',
+        reasonCapImage: '含图片且执行模不支持 → 留守 Strong',
+        reasonCapWindow: '上下文超执行模窗口 → 留守 Strong',
       },
       en: {
         nav: 'Orchestrator',
         title: 'Model Orchestrator',
-        intro: 'Bidirectional DSH native /plan integration: plans with strong effort in /plan, deterministically switches to Executor after Approve, with error auto-escalation and circuit-broken fallbacks.',
+        intro: 'Unified multi-model orchestration: Strong model inside /plan, deterministic Executor outside /plan, optional Strong subagent advisor escalation, and 3-tier native subagent routing.',
         statusRunning: 'Active',
         statusUnconfigured: 'Select Executor',
         statusDisabled: 'Disabled',
-        healthAllOk: 'Healthy',
-        healthOpenBadge: '{n} open',
+        dockAdviseOn: '● Advise',
+        dockAdviseOff: '○ Advise',
+        dockAdviseUnavailable: '○ Advise (no subagent)',
+        dockAdviseTitle: 'Click to toggle Strong subagent advisor escalation for this session',
+        dockAdviseUnavailableTitle: 'Advisor is enabled, but this session either lacks explicit-model subagent support or does not allow the Strong route in its policy (guidance inactive; click to toggle)',
         dockPlanActive: '● Plan',
         dockPlanIdle: '○ Plan',
         dockExecute: '● Exec',
-        dockEscalated: '● Escalated',
         dockLocked: '● Locked',
         dockDisabled: 'Off',
+        dockUnsupportedPreset: 'Preset unsupported',
         dockPlanTitle: 'Click to toggle DSH native /plan mode',
-        dockBreakerWarn: '● {n} open',
         dockLockShort: 'Lock',
         dockUnlockShort: 'Unlock',
-        dockLockTitle: 'Lock primary strong model',
+        dockLockTitle: 'Lock session baseline model',
         dockUnlockTitle: 'Resume orchestration',
         dockSessionUnknown: 'Session not ready',
-        resetHealth: 'Reset Breakers',
-        cardCoreTitle: 'Core Controls',
+        cardCoreTitle: 'Core Controls & Subagent Routing',
         enabled: 'Enable Model Orchestrator',
-        enabledDesc: 'Links native /plan, native subagent routing, error recovery, and circuit breaking.',
-        adaptiveEffort: 'Error-Triggered Effort Self-Healing',
-        adaptiveEffortDesc: 'Uses strong effort in /plan; bumps +1 tier on first tool error and escalates to Planner on repeated errors.',
-        circuitBreaker: 'Telemetry Circuit Breaker',
-        circuitBreakerDesc: 'Automatically cools down failing models, skips open nodes, and recovers via single-probe checks.',
-        routeSubagents: 'Auto-route native subagents',
-        routeSubagentsDesc: 'Route read-only/research subagents to Explorer and write subagents to Executor.',
-        cardModelsTitle: 'Model Roles & Fallback Chain',
-        flowPlanner: 'Planner · Native /plan',
-        flowExecutor: 'Executor · After Approve',
-        flowExplorer: 'Explorer · Read-only Subagents',
+        enabledDesc: 'Coordinates native /plan, Executor switching, Strong subagent advisor escalation, and 3-tier subagent routing.',
+        adviseEnabled: 'Enable Advisor Escalation (Strong Subagent)',
+        adviseEnabledDesc: 'Guides Executor to dispatch a Strong native subagent when blocked or hitting consecutive errors; automatically hidden inside /plan.',
+        routeSubagents: 'Guide model to select subagent tier (3-tier)',
+        routeSubagentsDesc: 'Injects Explorer / Executor / Strong routing guidance into the system prompt so the model picks the right tier per subtask (requires DSH subagent model selection allowlist).',
+        routeSubagentsAllowlistHint: 'Note: this session recorded no subagent model-selection policy, so cross-model subagent picks are blocked by the Host. Allow routes in DSH and start a new session.',
+        cardModelsTitle: 'Model Roles',
+        flowPlanner: 'Strong · /plan & Advisor/Review Subagents',
+        flowExecutor: 'Executor · Execution & Coding Subagents',
+        flowExplorer: 'Explorer · Read-only Search Subagents',
+        plannerLabel: 'Strong Model (Optional · Planner / Advisor)',
+        plannerHint: 'Used for /plan and review/audit/advisor subagents; empty inherits the session initial model.',
+        plannerInheritEmpty: 'Inherit session initial model (Recommended)',
         executorLabel: 'Executor Model',
-        executorHint: 'Deterministically selected after /plan approval and for write subagents.',
-        executorUnset: 'Unset (primary model & error scaling only)',
+        executorHint: 'Deterministically runs outside /plan and serves as the default coding subagent tier.',
+        executorUnset: 'Unset (keeps primary model, no Executor switch)',
         explorerLabel: 'Explorer Model (Optional)',
-        explorerHint: 'Used for read-only/research subagents; falls back to Executor when unset.',
+        explorerHint: 'Recommended to the model for read-only search/research subagents; falls back to Executor when unset.',
         explorerFollow: 'Follow Executor (default)',
-        plannerEffortLabel: 'Planner Reasoning Effort',
-        plannerEffortHint: 'Empty inherits composer choice (uses auto-high inside /plan); adaptive presets auto-map per model.',
+        plannerEffortLabel: 'Strong Reasoning Effort',
         effortLabel: 'Reasoning Effort',
         effortDefault: 'Default',
-        effortFollowExec: 'Follow Executor',
-        effortPlannerInherit: 'Inherit model default / composer (Recommended)',
+        effortPlannerInherit: 'Default (auto-high / inherit)',
         effortAutoMax: 'Adaptive Max (auto-max)',
         effortAutoHigh: 'Adaptive High (auto-high)',
         effortAutoBalanced: 'Adaptive Balanced (auto-balanced)',
@@ -190,27 +183,7 @@ window.__ModuleLoader__.load({
         providerId: 'Provider ID',
         modelId: 'Model ID',
         multimodalTag: 'Img',
-        fallbacksLabel: 'Fallback Chain (skips open circuit breakers sequentially)',
-        fallbacksEmpty: 'No fallbacks (escalates directly to Planner after retries)',
-        fallbackEffortLabel: 'Fallback reasoning effort',
-        addFallback: '+ Add fallback model…',
-        moveUp: 'Move up',
-        moveDown: 'Move down',
-        remove: 'Remove',
-        advTitle: 'Safety Net & Live Health Ledger',
-        advSub: 'Step checkpoints · Error escalation · Per-model circuit breaker & rework telemetry',
-        advThresholds: 'Safety Net & Subagent Override',
-        advHealth: 'Live Model Health Ledger (Persisted)',
-        noHealthData: 'No model telemetry recorded yet',
-        overrideExplicitSubagentModel: 'Override explicit subagent model',
-        overrideExplicitDesc: 'When off, preserves models explicitly chosen by subagent callers.',
-        maxExecuteSteps: 'Max Execute Steps',
-        maxConsecutiveErrors: 'Error Escalation Threshold',
-        healthClosed: 'Healthy',
-        healthOpen: 'Open',
-        healthHalfOpen: 'Half-Open',
-        healthStats: 'Lat {lat} · Cache {hit} · Rework {rework}',
-        tracesTitle: 'Recent Routing Decisions',
+        tracesTitle: 'Recent Routing Traces',
         noTraces: 'No routing decisions recorded yet',
         overridden: 'Customized',
         reset: 'Reset',
@@ -221,18 +194,29 @@ window.__ModuleLoader__.load({
         readOnly: 'This deployment stores settings read-only.',
         reasonUnconfigured: 'Executor unset · Kept primary',
         reasonDisabled: 'Orchestrator disabled',
-        reasonLocked: 'Session locked to Planner',
-        reasonPlanEnter: 'Native /plan · Strong Planner',
-        reasonPlanTurn: 'Native /plan active · Planner',
-        reasonPlanApproved: '/plan approved -> Executor',
+        reasonLocked: 'Session locked to baseline',
+        reasonUnsupportedPreset: 'Preset unsupported · Kept baseline',
+        reasonPlanEnter: 'Native /plan · Strong model',
+        reasonPlanCreated: 'Created in /plan · Strong model',
+        reasonPlanTurn: 'Native /plan active · Strong',
+        reasonPlanApproved: '/plan exited -> Executor',
+        reasonTurnExec: 'Execute phase -> Executor',
+        reasonCreatedExec: 'Session start -> Executor',
         reasonDockToggle: 'Dock toggled native /plan',
-        reasonAdaptiveUp: 'Adaptive · +1 tier on tool error',
-        reasonSubExplorer: 'Read-only subagent -> Explorer',
-        reasonSubExecutor: 'Write subagent -> Executor',
-        reasonSubPreserve: 'Preserved explicit subagent model',
-        reasonCheckpoint: 'Step checkpoint -> Planner',
-        reasonCapImage: 'Image unsupported -> Planner',
-        reasonCapWindow: 'Exceeds window -> Planner',
+        reasonSettingsUpdated: 'Settings updated · Reconciled',
+        reasonPresetSelected: 'Preset changed · Reconciled',
+        reasonUnlockReconcile: 'Unlocked · Resumed orchestration',
+        reasonRestoreBaseline: 'Restored session baseline model',
+        reasonAdviseOn: 'Session advisor enabled',
+        reasonAdviseOff: 'Session advisor disabled',
+        reasonSubExplorer: 'Subagent chose Explorer',
+        reasonSubExecutor: 'Subagent chose Executor',
+        reasonSubAdvisor: 'Subagent chose Strong',
+        reasonSubPreserve: 'Explicit subagent model',
+        reasonSubInherit: 'Inherited parent model',
+        reasonSubRoutingDisabled: 'Subagent routing off · Kept model',
+        reasonCapImage: 'Image unsupported -> Strong',
+        reasonCapWindow: 'Exceeds window -> Strong',
       },
     };
 
@@ -240,26 +224,35 @@ window.__ModuleLoader__.load({
       'bypass:executor-unconfigured': 'reasonUnconfigured',
       'bypass:disabled': 'reasonDisabled',
       'bypass:session-locked': 'reasonLocked',
+      'bypass:unsupported-preset': 'reasonUnsupportedPreset',
       'native-plan:enter': 'reasonPlanEnter',
+      'native-plan:created': 'reasonPlanCreated',
+      'native-plan:event': 'reasonPlanEnter',
+      'native-plan:event-off': 'reasonPlanApproved',
       'native-plan:turn': 'reasonPlanTurn',
       'native-plan:approved': 'reasonPlanApproved',
       'native-plan:dock-toggle': 'reasonDockToggle',
+      'settings:updated': 'reasonSettingsUpdated',
+      'preset:selected': 'reasonPresetSelected',
+      'unlock:reconcile': 'reasonUnlockReconcile',
+      'restore-baseline': 'reasonRestoreBaseline',
+      'advise:on': 'reasonAdviseOn',
+      'advise:off': 'reasonAdviseOff',
+      'turn:execute': 'reasonTurnExec',
+      'created:execute': 'reasonCreatedExec',
       'subagent:explorer': 'reasonSubExplorer',
       'subagent:executor': 'reasonSubExecutor',
+      'subagent:advisor': 'reasonSubAdvisor',
       'subagent:preserve-explicit-model': 'reasonSubPreserve',
+      'subagent:inherit-parent': 'reasonSubInherit',
+      'subagent:routing-disabled': 'reasonSubRoutingDisabled',
       'capability:image-unsupported': 'reasonCapImage',
       'capability:context-window': 'reasonCapWindow',
     };
 
-    function fill(template, vars) {
-      return String(template).replace(/\{(\w+)\}/g, (whole, key) => (key in vars ? String(vars[key]) : whole));
-    }
-
     function formatReason(reason, t) {
       if (!reason) return '';
       if (REASON_KEYS[reason]) return t(REASON_KEYS[reason]);
-      if (reason.startsWith('adaptive:effort-up-on-error')) return t('reasonAdaptiveUp');
-      if (reason.startsWith('checkpoint:max-execute-steps')) return t('reasonCheckpoint');
       return reason;
     }
 
@@ -297,17 +290,6 @@ window.__ModuleLoader__.load({
       return [...map.values()];
     }
 
-    // Mirrors health.js PERMANENT_CONFIG_CODES: config errors, not transient ones.
-    const PERMANENT_ERROR_CODES = new Set([
-      'AUTH',
-      'INVALID_CREDENTIAL',
-      'MISSING_CREDENTIAL',
-      'UNKNOWN_MODEL',
-      'UNSUPPORTED_REASONING_EFFORT',
-      'NO_ADAPTER',
-      'MODEL_UNSUPPORTED',
-    ]);
-
     function encodeModelPair(provider, model) {
       if (!provider || !model) return '';
       return JSON.stringify([provider, model]);
@@ -324,26 +306,9 @@ window.__ModuleLoader__.load({
       return ['', ''];
     }
 
-    function splitFallbackEntry(line) {
-      const clean = String(line || '').trim();
-      const atIdx = clean.lastIndexOf('@');
-      if (atIdx > 0) {
-        return { ref: clean.slice(0, atIdx).trim(), effort: clean.slice(atIdx + 1).trim() };
-      }
-      return { ref: clean, effort: '' };
-    }
-
-    function formatFallbackEntry(ref, effort) {
-      const cleanRef = String(ref || '').trim();
-      const cleanEff = String(effort || '').trim();
-      return cleanEff ? `${cleanRef}@${cleanEff}` : cleanRef;
-    }
-
-    function effortLabel(val, t, mode = false) {
+    function effortLabel(val, t, isPlanner = false) {
       if (!val) {
-        if (mode === true || mode === 'planner') return t('effortPlannerInherit');
-        if (mode === 'fallback') return t('effortFollowExec');
-        return t('effortDefault');
+        return isPlanner ? t('effortPlannerInherit') : t('effortDefault');
       }
       const map = {
         off: 'effortOff',
@@ -369,6 +334,8 @@ window.__ModuleLoader__.load({
       listeners: new Set(),
       timer: null,
       inflight: false,
+      pendingRefresh: false,
+      seq: 0,
       lastSessionId: '',
 
       subscribe(fn) {
@@ -393,24 +360,36 @@ window.__ModuleLoader__.load({
       },
 
       async refresh() {
-        if (this.inflight || typeof fetch !== 'function') return;
+        if (typeof fetch !== 'function') return;
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        if (this.inflight) {
+          this.pendingRefresh = true;
+          return;
+        }
         this.inflight = true;
+        const reqSeq = ++this.seq;
         try {
           const qs = this.lastSessionId ? `?sessionId=${encodeURIComponent(this.lastSessionId)}` : '';
           const res = await fetch(`/orchestrator/status${qs}`);
           if (!res.ok) return;
-          this.snapshot = await res.json();
+          const nextSnap = await res.json();
+          if (reqSeq !== this.seq) return;
+          this.snapshot = nextSnap;
           this.emit();
         } catch {
           /* keep last snapshot */
         } finally {
           this.inflight = false;
+          if (this.pendingRefresh && this.listeners.size > 0) {
+            this.pendingRefresh = false;
+            void this.refresh();
+          }
         }
       },
 
       async togglePlanMode(sessionId, active) {
         if (!sessionId || typeof fetch !== 'function') return;
+        const reqSeq = ++this.seq;
         try {
           const res = await fetch('/orchestrator/plan-mode', {
             method: 'POST',
@@ -418,13 +397,33 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ sessionId, active: Boolean(active) }),
           });
           if (!res.ok) return;
-          this.snapshot = await res.json();
+          const nextSnap = await res.json();
+          if (reqSeq !== this.seq) return;
+          this.snapshot = nextSnap;
+          this.emit();
+        } catch { /* noop */ }
+      },
+
+      async setSessionAdvise(sessionId, enabled) {
+        if (!sessionId || typeof fetch !== 'function') return;
+        const reqSeq = ++this.seq;
+        try {
+          const res = await fetch('/orchestrator/session-advise', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, enabled }),
+          });
+          if (!res.ok) return;
+          const nextSnap = await res.json();
+          if (reqSeq !== this.seq) return;
+          this.snapshot = nextSnap;
           this.emit();
         } catch { /* noop */ }
       },
 
       async toggleLock(sessionId, locked) {
         if (!sessionId || typeof fetch !== 'function') return;
+        const reqSeq = ++this.seq;
         try {
           const res = await fetch('/orchestrator/session-lock', {
             method: 'POST',
@@ -432,16 +431,10 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ sessionId, locked }),
           });
           if (!res.ok) return;
-          this.snapshot = await res.json();
+          const nextSnap = await res.json();
+          if (reqSeq !== this.seq) return;
+          this.snapshot = nextSnap;
           this.emit();
-        } catch { /* noop */ }
-      },
-
-      async resetHealth() {
-        if (typeof fetch !== 'function') return;
-        try {
-          await fetch('/orchestrator/reset-health', { method: 'POST' });
-          await this.refresh();
         } catch { /* noop */ }
       },
 
@@ -468,16 +461,16 @@ window.__ModuleLoader__.load({
 .orch-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
 .orch-badge-plan{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#0284c7) 14%,transparent);color:var(--dsw-alias-state-business-primary,#0284c7)}
 .orch-badge-exec{background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#059669) 14%,transparent);color:var(--dsw-alias-state-success-primary,#059669)}
-.orch-badge-review{background:color-mix(in srgb,var(--dsw-alias-state-warn-label,#d97706) 16%,transparent);color:var(--dsw-alias-state-warn-label,#d97706)}
+.orch-badge-advisor{background:color-mix(in srgb,var(--dsw-alias-state-warn-label,#d97706) 16%,transparent);color:var(--dsw-alias-state-warn-label,#d97706)}
 .orch-badge-locked{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 14%,transparent);color:var(--dsw-alias-state-error-primary,#dc2626)}
-.orch-error-code{color:var(--dsw-alias-state-error-primary,#dc2626)}
 .orch-badge-muted{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-secondary,inherit)}
-.orch-plan-btn{box-sizing:border-box;appearance:none;border:0;display:inline-flex;align-items:center;gap:4px;height:21px;padding:0 8px;border-radius:999px;font:inherit;font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:filter 120ms ease}
-.orch-plan-btn:hover:not(:disabled){filter:brightness(0.95)}
-.orch-plan-btn:disabled{cursor:default;opacity:.75}
+.orch-plan-btn,.orch-mode-btn{box-sizing:border-box;appearance:none;border:0;display:inline-flex;align-items:center;gap:4px;height:21px;padding:0 8px;border-radius:999px;font:inherit;font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:filter 120ms ease}
+.orch-plan-btn:hover:not(:disabled),.orch-mode-btn:hover:not(:disabled){filter:brightness(0.95)}
+.orch-plan-btn:disabled,.orch-mode-btn:disabled{cursor:default;opacity:.75}
 .orch-model{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-primary,inherit);white-space:nowrap;max-width:150px;overflow:hidden;text-overflow:ellipsis}
 .orch-dock-lock{box-sizing:border-box;appearance:none;display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 7px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.32));border-radius:999px;background:transparent;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;flex:none}
-.orch-dock-lock:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1))}
+.orch-dock-lock:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1))}
+.orch-dock-lock:disabled{opacity:.5;cursor:default}
 .orch-btn{box-sizing:border-box;appearance:none;display:inline-flex;align-items:center;justify-content:center;height:28px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.32));border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:12px;line-height:18px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background 120ms ease}
 .orch-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1))}
 .orch-btn-primary{background:var(--dsw-alias-brand-primary,#4d6bfe);border-color:var(--dsw-alias-brand-primary,#4d6bfe);color:#fff}
@@ -491,7 +484,6 @@ window.__ModuleLoader__.load({
 .orch-section{max-width:740px;color:var(--dsw-alias-label-primary,var(--dsh-alias-label-primary,inherit));font:inherit;display:flex;flex-direction:column;gap:14px;padding-bottom:28px}
 .orch-head{display:flex;flex-direction:column;gap:6px}
 .orch-head-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.orch-head-actions{display:flex;align-items:center;gap:8px}
 .orch-heading{margin:0;font-size:18px;line-height:26px;font-weight:500;color:var(--dsw-alias-label-primary,inherit)}
 .orch-intro{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary,inherit)}
 
@@ -515,7 +507,7 @@ window.__ModuleLoader__.load({
 .orch-flow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 10px;border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.05));border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16))}
 .orch-flow-arrow{font-size:12px;color:var(--dsw-alias-label-tertiary,inherit);font-weight:500}
 
-.orch-model-row{display:grid;grid-template-columns:minmax(0,1fr) 168px;gap:8px;align-items:center}
+.orch-model-row{display:grid;grid-template-columns:minmax(0,1fr) 178px;gap:8px;align-items:center}
 @media (max-width:560px){.orch-model-row{grid-template-columns:1fr}}
 .orch-field{display:flex;flex-direction:column;gap:6px}
 .orch-labelrow{display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -529,20 +521,10 @@ window.__ModuleLoader__.load({
 .orch-input:focus,.orch-select:focus{outline:none;border-color:var(--dsw-alias-state-business-primary,var(--dsw-alias-brand-primary,#0284c7));box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-business-primary,#0284c7) 18%,transparent)}
 .orch-input::placeholder{color:var(--dsw-alias-label-dimmed,var(--dsw-alias-label-tertiary,inherit))}
 
-.orch-fb-list{display:flex;flex-direction:column;gap:6px}
-.orch-fb-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px 5px 10px;border-radius:var(--dsw-radius-md,8px);border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.24));background:var(--dsw-alias-bg-layer-1,transparent);font-size:12px;line-height:18px}
-.orch-fb-name{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:12px;color:var(--dsw-alias-label-primary,inherit);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.orch-fb-actions{display:flex;align-items:center;gap:6px;flex:none}
-.orch-fb-effort{width:138px;height:26px;padding:0 8px;font-size:12px;line-height:18px;flex:none}
-.orch-icon-btn{box-sizing:border-box;appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-tertiary,inherit);border-radius:var(--dsw-radius-sm,6px);width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;cursor:pointer}
-.orch-icon-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,inherit)}
-.orch-icon-btn:disabled{opacity:.35;cursor:default}
-
 .orch-disclosure-btn{box-sizing:border-box;appearance:none;width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.22));border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-bg-module-platform,transparent);color:var(--dsw-alias-label-primary,inherit);font:inherit;cursor:pointer;text-align:left;transition:background 120ms ease}
 .orch-disclosure-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.05))}
 .orch-disclosure-btn[aria-expanded='true']{border-bottom-left-radius:0;border-bottom-right-radius:0;border-bottom-color:transparent}
-.orch-disclosure-panel{border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.22));border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16));border-bottom-left-radius:var(--dsw-radius-lg,12px);border-bottom-right-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-bg-module-platform,transparent);padding:14px 16px;display:flex;flex-direction:column;gap:14px}
-.orch-subhead{font-size:11px;line-height:16px;font-weight:600;letter-spacing:.03em;color:var(--dsw-alias-label-tertiary,inherit)}
+.orch-disclosure-panel{border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.22));border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16));border-bottom-left-radius:var(--dsw-radius-lg,12px);border-bottom-right-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-bg-module-platform,transparent);padding:14px 16px;display:flex;flex-direction:column;gap:10px}
 .orch-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 @media (max-width:560px){.orch-grid-2{grid-template-columns:1fr}}
 
@@ -567,7 +549,7 @@ window.__ModuleLoader__.load({
       } catch { /* cosmetic */ }
     }
 
-    // ---- Field specs (15 lean fields) --------------------------------------
+    // ---- Field specs (13 lean fields) --------------------------------------
 
     function boolSpec(field, fallback) {
       return {
@@ -585,45 +567,19 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function numSpec(field, fallback) {
-      return {
-        field,
-        format: (v) => (Number.isFinite(Number(v)) ? String(v) : String(fallback)),
-        parse: (text) => {
-          const n = Number(text);
-          if (!Number.isFinite(n)) return undefined;
-          return { kind: 'set', value: Math.trunc(n) };
-        },
-      };
-    }
-
-    function linesSpec(field) {
-      return {
-        field,
-        format: (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.length > 0).join('\n') : ''),
-        parse: (text) => ({
-          kind: 'set',
-          value: String(text ?? '').split('\n').map((s) => s.trim()).filter(Boolean),
-        }),
-      };
-    }
-
     const FIELD_SPECS = [
       boolSpec('enabled', true),
+      boolSpec('adviseEnabled', true),
+      strSpec('plannerProvider', ''),
+      strSpec('plannerModel', ''),
+      strSpec('plannerReasoningEffort', ''),
       strSpec('executorProvider', ''),
       strSpec('executorModel', ''),
       strSpec('executorReasoningEffort', 'auto-low'),
-      linesSpec('executorFallbacks'),
       strSpec('explorerProvider', ''),
       strSpec('explorerModel', ''),
       strSpec('explorerReasoningEffort', 'off'),
-      strSpec('plannerReasoningEffort', ''),
-      boolSpec('adaptiveEffort', true),
-      boolSpec('circuitBreaker', true),
       boolSpec('routeSubagents', true),
-      boolSpec('overrideExplicitSubagentModel', false),
-      numSpec('maxExecuteSteps', 10),
-      numSpec('maxConsecutiveErrors', 2),
     ];
 
     // ---- Self-contained ConfigForm model -----------------------------------
@@ -922,7 +878,8 @@ window.__ModuleLoader__.load({
         : null;
 
       const [snap, setSnap] = React.useState(statusStore.snapshot);
-      const [toggling, setToggling] = React.useState(false);
+      const [togglingPlan, setTogglingPlan] = React.useState(false);
+      const [togglingAdvise, setTogglingAdvise] = React.useState(false);
       const hint = extractSessionHint(props);
 
       React.useEffect(() => {
@@ -940,8 +897,22 @@ window.__ModuleLoader__.load({
 
       const rawSess = snap.session;
       const sess = (hint && rawSess?.sessionId && rawSess.sessionId !== hint) ? null : rawSess;
+      if (sess !== null && sess.presetSupported === false) {
+        return h('div', { className: 'orch-dock' }, [
+          h('span', {
+            key: 'unsupported',
+            className: 'orch-badge orch-badge-muted',
+            title: t('reasonUnsupportedPreset'),
+          }, t('dockUnsupportedPreset')),
+        ]);
+      }
       const sessionId = hint || sess?.sessionId || snap.activeSessionId || '';
       const locked = Boolean(sess?.locked);
+      const adviseOn = typeof sess?.adviseEnabled === 'boolean'
+        ? sess.adviseEnabled
+        : snap.rules?.adviseEnabled !== false;
+      const adviseUnavailable = adviseOn && sess !== null && sess.subagentAvailable === false;
+
       const rawPhase = sess?.phase || 'idle';
       const isPlanActive = livePlanActive !== null ? livePlanActive : Boolean(sess?.nativePlanActive);
       const phase = isPlanActive ? 'plan' : (rawPhase === 'plan' ? 'idle' : rawPhase);
@@ -957,9 +928,6 @@ window.__ModuleLoader__.load({
       } else if (phase === 'execute') {
         planBtnClass = 'orch-plan-btn orch-badge-exec';
         planBtnText = t('dockExecute');
-      } else if (phase === 'escalated') {
-        planBtnClass = 'orch-plan-btn orch-badge-review';
-        planBtnText = t('dockEscalated');
       }
 
       const target = sess?.activeTarget;
@@ -967,12 +935,9 @@ window.__ModuleLoader__.load({
         ? `${target.model}${target.reasoningEffort ? ` · ${target.reasoningEffort}` : ''}`
         : (snap.rules?.executorTarget ? `-> ${snap.rules.executorTarget}` : '');
 
-      const healthList = Array.isArray(snap.modelHealth) ? snap.modelHealth : [];
-      const openCount = healthList.filter((m) => m.state === 'open').length;
-
       const handlePlanToggle = async () => {
-        if (!sessionId || locked || toggling) return;
-        setToggling(true);
+        if (!sessionId || locked || togglingPlan) return;
+        setTogglingPlan(true);
         try {
           if (typeof props.toggleNativePlan === 'function') {
             await props.toggleNativePlan(!isPlanActive);
@@ -980,7 +945,17 @@ window.__ModuleLoader__.load({
             await statusStore.togglePlanMode(sessionId, !isPlanActive);
           }
         } finally {
-          setToggling(false);
+          setTogglingPlan(false);
+        }
+      };
+
+      const handleAdviseToggle = async () => {
+        if (sess === null || !sessionId || locked || togglingAdvise) return;
+        setTogglingAdvise(true);
+        try {
+          await statusStore.setSessionAdvise(sessionId, !adviseOn);
+        } finally {
+          setTogglingAdvise(false);
         }
       };
 
@@ -990,9 +965,19 @@ window.__ModuleLoader__.load({
           type: 'button',
           className: planBtnClass,
           title: t('dockPlanTitle'),
-          disabled: toggling || !sessionId || locked,
+          disabled: togglingPlan || !sessionId || locked,
           onClick: () => void handlePlanToggle(),
         }, planBtnText),
+        h('button', {
+          key: 'advise',
+          type: 'button',
+          className: `orch-mode-btn ${adviseOn && !adviseUnavailable ? 'orch-badge-advisor' : 'orch-badge-muted'}`,
+          title: sess === null
+            ? t('dockSessionUnknown')
+            : adviseUnavailable ? t('dockAdviseUnavailableTitle') : t('dockAdviseTitle'),
+          disabled: sess === null || locked || togglingAdvise,
+          onClick: () => void handleAdviseToggle(),
+        }, adviseOn ? (adviseUnavailable ? t('dockAdviseUnavailable') : t('dockAdviseOn')) : t('dockAdviseOff')),
         modelLabel
           ? h('span', {
               key: 'm',
@@ -1000,16 +985,11 @@ window.__ModuleLoader__.load({
               title: target ? `${target.provider}/${target.model}${target.reasoningEffort ? `@${target.reasoningEffort}` : ''}` : '',
             }, modelLabel)
           : null,
-        openCount > 0
-          ? h('span', { key: 'cb', className: 'orch-badge orch-badge-locked' }, fill(t('dockBreakerWarn'), { n: openCount }))
-          : null,
         sessionId
           ? h('button', {
               key: 'lock',
               type: 'button',
               className: 'orch-dock-lock',
-              // A null `sess` means the hint does not resolve to a known session;
-              // locking it would mint a record for an id the host never saw.
               disabled: sess === null,
               title: sess === null
                 ? t('dockSessionUnknown')
@@ -1032,9 +1012,9 @@ window.__ModuleLoader__.load({
       ensureStyles();
       const formState = React.useSyncExternalStore(store.subscribe, store.getSnapshot);
       const [statusSnap, setStatusSnap] = React.useState(statusStore.snapshot);
+      const [manualPlan, setManualPlan] = React.useState(false);
       const [manualExec, setManualExec] = React.useState(false);
       const [manualExp, setManualExp] = React.useState(false);
-      const [showAdvanced, setShowAdvanced] = React.useState(false);
       const [showTraces, setShowTraces] = React.useState(false);
       React.useEffect(() => statusStore.subscribe(setStatusSnap), []);
 
@@ -1044,30 +1024,22 @@ window.__ModuleLoader__.load({
 
       const models = Array.isArray(statusSnap?.availableModels) ? statusSnap.availableModels : [];
       const modelGroups = groupModelsByProvider(models);
-      const healthList = Array.isArray(statusSnap?.modelHealth) ? statusSnap.modelHealth : [];
-      const openBreakers = healthList.filter((m) => m.state === 'open').length;
-      const traces = Array.isArray(statusSnap?.traces) ? statusSnap.traces.slice(0, 10) : [];
+      const traces = Array.isArray(statusSnap?.traces) ? statusSnap.traces.slice(0, 12) : [];
 
+      const planProv = formState.plannerProvider?.text ?? '';
+      const planModel = formState.plannerModel?.text ?? '';
       const execProv = formState.executorProvider?.text ?? '';
       const execModel = formState.executorModel?.text ?? '';
       const expProv = formState.explorerProvider?.text ?? '';
       const expModel = formState.explorerModel?.text ?? '';
       const isConfigured = Boolean(execProv && execModel);
 
-      const fallbackLines = String(formState.executorFallbacks?.text ?? '')
-        .split('\n').map((s) => s.trim()).filter(Boolean);
-
-      const updateFallbacks = (nextList) => actions.edit('executorFallbacks', nextList.join('\n'));
-      const moveFallback = (idx, dir) => {
-        const next = [...fallbackLines];
-        const target = idx + dir;
-        if (target < 0 || target >= next.length) return;
-        [next[idx], next[target]] = [next[target], next[idx]];
-        updateFallbacks(next);
-      };
-
       const fieldTag = (field) => (formState[field]?.overridden
         ? h('span', { key: `o-${field}`, className: 'orch-small-badge' }, t('overridden'))
+        : null);
+
+      const pairTag = (provField, modelField) => ((formState[provField]?.overridden || formState[modelField]?.overridden)
+        ? h('span', { key: `o-${modelField}`, className: 'orch-small-badge' }, t('overridden'))
         : null);
 
       const resetLink = (field) => (formState[field]?.overridden
@@ -1077,6 +1049,19 @@ window.__ModuleLoader__.load({
             className: 'orch-link-btn',
             disabled,
             onClick: () => actions.resetField(field),
+          }, t('reset'))
+        : null);
+
+      const pairResetLink = (provField, modelField) => ((formState[provField]?.overridden || formState[modelField]?.overridden)
+        ? h('button', {
+            key: `r-${modelField}`,
+            type: 'button',
+            className: 'orch-link-btn',
+            disabled,
+            onClick: () => {
+              actions.resetField(provField);
+              actions.resetField(modelField);
+            },
           }, t('reset'))
         : null);
 
@@ -1101,7 +1086,7 @@ window.__ModuleLoader__.load({
         ]);
       };
 
-      const numInput = (field, labelKey, placeholder = '') => h('div', { key: field, className: 'orch-field' }, [
+      const textInput = (field, labelKey, placeholder = '', hintKey = '') => h('div', { key: field, className: 'orch-field' }, [
         h('div', { key: 'lr', className: 'orch-labelrow' }, [
           h('div', { key: 'll', className: 'orch-labelleft' }, [
             h('span', { key: 'l', className: 'orch-label' }, t(labelKey)),
@@ -1109,6 +1094,7 @@ window.__ModuleLoader__.load({
           ]),
           resetLink(field),
         ]),
+        hintKey ? h('div', { key: 'h', className: 'orch-row-desc' }, t(hintKey)) : null,
         h('input', {
           key: 'in',
           type: 'text',
@@ -1120,32 +1106,18 @@ window.__ModuleLoader__.load({
         }),
       ]);
 
-      const effortSelect = (field) => {
+      const effortSelect = (field, isPlanner = false) => {
         const curVal = formState[field]?.text ?? '';
-        const opts = curVal && !EFFORT_OPTIONS.includes(curVal) ? [...EFFORT_OPTIONS, curVal] : EFFORT_OPTIONS;
+        const baseOpts = isPlanner ? PLANNER_EFFORT_OPTIONS : EFFORT_OPTIONS;
+        const opts = curVal && !baseOpts.includes(curVal) ? [...baseOpts, curVal] : baseOpts;
         return h('select', {
           key: `eff-${field}`,
           className: 'orch-select',
           value: curVal,
           disabled,
-          'aria-label': t('effortLabel'),
+          'aria-label': t(isPlanner ? 'plannerEffortLabel' : 'effortLabel'),
           onChange: (e) => actions.edit(field, e.target.value),
-        }, opts.map((opt) => h('option', { key: opt || 'default', value: opt }, effortLabel(opt, t, false))));
-      };
-
-      const plannerEffortSelect = (field) => {
-        const curVal = formState[field]?.text ?? '';
-        const opts = curVal && !PLANNER_EFFORT_OPTIONS.includes(curVal)
-          ? [...PLANNER_EFFORT_OPTIONS, curVal]
-          : PLANNER_EFFORT_OPTIONS;
-        return h('select', {
-          key: `peff-${field}`,
-          className: 'orch-select',
-          value: curVal,
-          disabled,
-          'aria-label': t('plannerEffortLabel'),
-          onChange: (e) => actions.edit(field, e.target.value),
-        }, opts.map((opt) => h('option', { key: opt || 'default', value: opt }, effortLabel(opt, t, true))));
+        }, opts.map((opt) => h('option', { key: opt || 'default', value: opt }, effortLabel(opt, t, isPlanner))));
       };
 
       let statusBadgeClass = 'orch-badge orch-badge-muted';
@@ -1154,12 +1126,9 @@ window.__ModuleLoader__.load({
         statusBadgeClass = 'orch-badge orch-badge-exec';
         statusBadgeText = t('statusRunning');
       } else if (isEnabled) {
-        statusBadgeClass = 'orch-badge orch-badge-review';
+        statusBadgeClass = 'orch-badge orch-badge-advisor';
         statusBadgeText = t('statusUnconfigured');
       }
-
-      const healthBadgeClass = openBreakers > 0 ? 'orch-badge orch-badge-locked' : 'orch-badge orch-badge-plan';
-      const healthBadgeText = openBreakers > 0 ? fill(t('healthOpenBadge'), { n: openBreakers }) : t('healthAllOk');
 
       return h('div', { className: 'orch-section' }, [
         // Header
@@ -1171,18 +1140,6 @@ window.__ModuleLoader__.load({
                 h('span', { key: 'd', className: 'orch-dot' }),
                 statusBadgeText,
               ]),
-              h('span', { key: 'hb', className: healthBadgeClass }, [
-                h('span', { key: 'd', className: 'orch-dot' }),
-                healthBadgeText,
-              ]),
-            ]),
-            h('div', { key: 'acts', className: 'orch-head-actions' }, [
-              h('button', {
-                key: 'rh',
-                type: 'button',
-                className: 'orch-btn',
-                onClick: () => void statusStore.resetHealth(),
-              }, t('resetHealth')),
             ]),
           ]),
           h('p', { key: 'i', className: 'orch-intro' }, t('intro')),
@@ -1203,26 +1160,69 @@ window.__ModuleLoader__.load({
           onSave: actions.save,
           onDiscard: actions.discard,
           children: [
-            // Card 1: Model Role Assignment & Fallbacks
-            h('div', { key: 'c1', className: 'orch-card' }, [
+            // Card 1: 3-Role Model Assignment
+            h('div', { key: 'c-models', className: 'orch-card' }, [
               h('div', { key: 'ch', className: 'orch-card-head' }, t('cardModelsTitle')),
               h('div', { key: 'flow', className: 'orch-flow' }, [
                 h('span', { key: 'p', className: 'orch-badge orch-badge-plan' }, t('flowPlanner')),
-                h('span', { key: 'a1', className: 'orch-flow-arrow' }, '->'),
+                h('span', { key: 'a1', className: 'orch-flow-arrow' }, '⇄'),
                 h('span', { key: 'e', className: 'orch-badge orch-badge-exec' }, t('flowExecutor')),
                 h('span', { key: 'a2', className: 'orch-flow-arrow' }, '·'),
-                h('span', { key: 'x', className: 'orch-badge orch-badge-review' }, t('flowExplorer')),
+                h('span', { key: 'x', className: 'orch-badge orch-badge-advisor' }, t('flowExplorer')),
               ]),
+
+              // Strong (Planner / Advisor) Picker + Effort
+              h('div', { key: 'plan', className: 'orch-field' }, [
+                h('div', { key: 'lr', className: 'orch-labelrow' }, [
+                  h('div', { key: 'll', className: 'orch-labelleft' }, [
+                    h('span', { key: 'l', className: 'orch-label' }, t('plannerLabel')),
+                    pairTag('plannerProvider', 'plannerModel'),
+                  ]),
+                  h('div', { key: 'act', style: { display: 'flex', gap: '10px' } }, [
+                    pairResetLink('plannerProvider', 'plannerModel'),
+                    h('button', {
+                      key: 'man',
+                      type: 'button',
+                      className: 'orch-link-btn',
+                      onClick: () => setManualPlan((v) => !v),
+                    }, manualPlan ? t('manualHide') : t('manualToggle')),
+                  ]),
+                ]),
+                h('div', { key: 'desc', className: 'orch-row-desc' }, t('plannerHint')),
+                h('div', { key: 'mr', className: 'orch-model-row' }, [
+                  h(GroupedModelSelect, {
+                    key: 'sel',
+                    valuePair: encodeModelPair(planProv, planModel),
+                    groups: modelGroups,
+                    emptyLabel: t('plannerInheritEmpty'),
+                    disabled,
+                    t,
+                    onSelectPair: (p, m) => {
+                      actions.edit('plannerProvider', p);
+                      actions.edit('plannerModel', m);
+                    },
+                  }),
+                  effortSelect('plannerReasoningEffort', true),
+                ]),
+                manualPlan
+                  ? h('div', { key: 'man-row', className: 'orch-grid-2', style: { marginTop: '4px' } }, [
+                      textInput('plannerProvider', 'providerId', 'optional'),
+                      textInput('plannerModel', 'modelId', 'optional'),
+                    ])
+                  : null,
+              ]),
+
+              h('div', { key: 'd1', className: 'orch-divider' }),
 
               // Executor Picker + Effort
               h('div', { key: 'exec', className: 'orch-field' }, [
                 h('div', { key: 'lr', className: 'orch-labelrow' }, [
                   h('div', { key: 'll', className: 'orch-labelleft' }, [
                     h('span', { key: 'l', className: 'orch-label' }, t('executorLabel')),
-                    fieldTag('executorModel'),
+                    pairTag('executorProvider', 'executorModel'),
                   ]),
                   h('div', { key: 'act', style: { display: 'flex', gap: '10px' } }, [
-                    resetLink('executorModel'),
+                    pairResetLink('executorProvider', 'executorModel'),
                     h('button', {
                       key: 'man',
                       type: 'button',
@@ -1245,27 +1245,27 @@ window.__ModuleLoader__.load({
                       actions.edit('executorModel', m);
                     },
                   }),
-                  effortSelect('executorReasoningEffort'),
+                  effortSelect('executorReasoningEffort', false),
                 ]),
                 manualExec
                   ? h('div', { key: 'man-row', className: 'orch-grid-2', style: { marginTop: '4px' } }, [
-                      numInput('executorProvider', 'providerId', 'e.g. zai-coding-cn'),
-                      numInput('executorModel', 'modelId', 'e.g. glm-5.4'),
+                      textInput('executorProvider', 'providerId', 'e.g. zai-coding-cn'),
+                      textInput('executorModel', 'modelId', 'e.g. glm-5.4'),
                     ])
                   : null,
               ]),
 
-              h('div', { key: 'd1', className: 'orch-divider' }),
+              h('div', { key: 'd2', className: 'orch-divider' }),
 
               // Explorer Picker + Effort
               h('div', { key: 'exp', className: 'orch-field' }, [
                 h('div', { key: 'lr', className: 'orch-labelrow' }, [
                   h('div', { key: 'll', className: 'orch-labelleft' }, [
                     h('span', { key: 'l', className: 'orch-label' }, t('explorerLabel')),
-                    fieldTag('explorerModel'),
+                    pairTag('explorerProvider', 'explorerModel'),
                   ]),
                   h('div', { key: 'act', style: { display: 'flex', gap: '10px' } }, [
-                    resetLink('explorerModel'),
+                    pairResetLink('explorerProvider', 'explorerModel'),
                     h('button', {
                       key: 'man',
                       type: 'button',
@@ -1288,189 +1288,37 @@ window.__ModuleLoader__.load({
                       actions.edit('explorerModel', m);
                     },
                   }),
-                  effortSelect('explorerReasoningEffort'),
+                  effortSelect('explorerReasoningEffort', false),
                 ]),
                 manualExp
                   ? h('div', { key: 'man-row', className: 'orch-grid-2', style: { marginTop: '4px' } }, [
-                      numInput('explorerProvider', 'providerId', 'optional'),
-                      numInput('explorerModel', 'modelId', 'optional'),
+                      textInput('explorerProvider', 'providerId', 'optional'),
+                      textInput('explorerModel', 'modelId', 'optional'),
                     ])
                   : null,
-              ]),
-
-              h('div', { key: 'd2', className: 'orch-divider' }),
-
-              // Fallback Chain Manager with per-entry effort picker
-              h('div', { key: 'fb', className: 'orch-field' }, [
-                h('div', { key: 'lr', className: 'orch-labelrow' }, [
-                  h('div', { key: 'll', className: 'orch-labelleft' }, [
-                    h('span', { key: 'l', className: 'orch-label' }, t('fallbacksLabel')),
-                    fieldTag('executorFallbacks'),
-                  ]),
-                  resetLink('executorFallbacks'),
-                ]),
-                fallbackLines.length === 0
-                  ? h('div', { key: 'empty', className: 'orch-row-desc' }, t('fallbacksEmpty'))
-                  : h('div', { key: 'list', className: 'orch-fb-list' }, fallbackLines.map((line, idx) => {
-                      const { ref, effort } = splitFallbackEntry(line);
-                      const fbEffortOpts = effort && !FALLBACK_EFFORT_OPTIONS.includes(effort)
-                        ? [...FALLBACK_EFFORT_OPTIONS, effort]
-                        : FALLBACK_EFFORT_OPTIONS;
-                      return h('div', {
-                        key: `${ref}-${idx}`,
-                        className: 'orch-fb-item',
-                      }, [
-                        h('span', { key: 'n', className: 'orch-fb-name', title: line }, `${idx + 1}. ${ref}`),
-                        h('div', { key: 'ac', className: 'orch-fb-actions' }, [
-                          h('select', {
-                            key: 'eff',
-                            className: 'orch-select orch-fb-effort',
-                            value: effort,
-                            disabled,
-                            'aria-label': t('fallbackEffortLabel'),
-                            onChange: (e) => {
-                              const nextEntry = formatFallbackEntry(ref, e.target.value);
-                              updateFallbacks(fallbackLines.map((l, i) => (i === idx ? nextEntry : l)));
-                            },
-                          }, fbEffortOpts.map((opt) => h('option', { key: opt || 'follow', value: opt }, effortLabel(opt, t, 'fallback')))),
-                          h('button', {
-                            key: 'up',
-                            type: 'button',
-                            className: 'orch-icon-btn',
-                            title: t('moveUp'),
-                            disabled: disabled || idx === 0,
-                            onClick: () => moveFallback(idx, -1),
-                          }, '↑'),
-                          h('button', {
-                            key: 'dn',
-                            type: 'button',
-                            className: 'orch-icon-btn',
-                            title: t('moveDown'),
-                            disabled: disabled || idx === fallbackLines.length - 1,
-                            onClick: () => moveFallback(idx, 1),
-                          }, '↓'),
-                          h('button', {
-                            key: 'rm',
-                            type: 'button',
-                            className: 'orch-icon-btn',
-                            title: t('remove'),
-                            disabled,
-                            onClick: () => updateFallbacks(fallbackLines.filter((_, i) => i !== idx)),
-                          }, '×'),
-                        ]),
-                      ]);
-                    })),
-                h(GroupedModelSelect, {
-                  key: 'add-fb',
-                  valuePair: '',
-                  groups: modelGroups,
-                  emptyLabel: t('addFallback'),
-                  disabled,
-                  t,
-                  onSelectPair: (p, m) => {
-                    if (!p || !m) return;
-                    const ref = `${p}/${m}`;
-                    if (fallbackLines.some((l) => splitFallbackEntry(l).ref === ref)) return;
-                    const eff = formState.executorReasoningEffort?.text || '';
-                    updateFallbacks([...fallbackLines, formatFallbackEntry(ref, eff)]);
-                  },
-                }),
-              ]),
-
-              h('div', { key: 'd3', className: 'orch-divider' }),
-
-              // Planner Effort Override
-              h('div', { key: 'pe', className: 'orch-row' }, [
-                h('div', { key: 'txt', className: 'orch-row-text' }, [
-                  h('div', { key: 't', className: 'orch-row-title' }, [
-                    h('span', { key: 'l' }, t('plannerEffortLabel')),
-                    fieldTag('plannerReasoningEffort'),
-                    resetLink('plannerReasoningEffort'),
-                  ]),
-                  h('div', { key: 'd', className: 'orch-row-desc' }, t('plannerEffortHint')),
-                ]),
-                h('div', { key: 'ctrl', style: { width: '230px', flex: 'none' } }, plannerEffortSelect('plannerReasoningEffort')),
               ]),
             ]),
 
             // Card 2: Core Switches
-            h('div', { key: 'c2', className: 'orch-card' }, [
+            h('div', { key: 'c-core', className: 'orch-card' }, [
               h('div', { key: 'ch', className: 'orch-card-head' }, t('cardCoreTitle')),
               switchRow('enabled', 'enabled', 'enabledDesc'),
+              h('div', { key: 'd0', className: 'orch-divider' }),
+              switchRow('adviseEnabled', 'adviseEnabled', 'adviseEnabledDesc'),
               h('div', { key: 'd1', className: 'orch-divider' }),
-              switchRow('adaptiveEffort', 'adaptiveEffort', 'adaptiveEffortDesc'),
-              h('div', { key: 'd2', className: 'orch-divider' }),
-              switchRow('circuitBreaker', 'circuitBreaker', 'circuitBreakerDesc'),
-              h('div', { key: 'd3', className: 'orch-divider' }),
               switchRow('routeSubagents', 'routeSubagents', 'routeSubagentsDesc'),
-            ]),
-
-            // Disclosure 1: Safety Net & Live Health Ledger
-            h('div', { key: 'adv-wrap' }, [
-              h('button', {
-                key: 'btn',
-                type: 'button',
-                className: 'orch-disclosure-btn',
-                'aria-expanded': showAdvanced ? 'true' : 'false',
-                onClick: () => setShowAdvanced((v) => !v),
-              }, [
-                h('div', { key: 'txt', className: 'orch-row-text' }, [
-                  h('span', { key: 't', className: 'orch-label' }, t('advTitle')),
-                  h('span', { key: 's', className: 'orch-row-desc' }, t('advSub')),
-                ]),
-                h('span', { key: 'chev', style: { fontSize: '12px', opacity: '.7' } }, showAdvanced ? '▾' : '▸'),
-              ]),
-              showAdvanced
-                ? h('div', { key: 'panel', className: 'orch-disclosure-panel' }, [
-                    h('div', { key: 'g1', className: 'orch-subhead' }, t('advThresholds')),
-                    switchRow('overrideExplicitSubagentModel', 'overrideExplicitSubagentModel', 'overrideExplicitDesc'),
-                    h('div', { key: 'safe-grid', className: 'orch-grid-2' }, [
-                      numInput('maxExecuteSteps', 'maxExecuteSteps', '10'),
-                      numInput('maxConsecutiveErrors', 'maxConsecutiveErrors', '2'),
-                    ]),
-                    h('div', { key: 'da', className: 'orch-divider' }),
-                    h('div', { key: 'g2', className: 'orch-subhead' }, t('advHealth')),
-                    healthList.length === 0
-                      ? h('span', { key: 'nh', className: 'orch-row-desc' }, t('noHealthData'))
-                      : healthList.map((m) => {
-                          const hb = m.state === 'open'
-                            ? 'orch-badge orch-badge-locked'
-                            : m.state === 'half-open'
-                              ? 'orch-badge orch-badge-review'
-                              : 'orch-badge orch-badge-exec';
-                          const hLabel = m.state === 'open'
-                            ? `${t('healthOpen')} (${Math.ceil((m.cooldownRemainingMs || 0) / 1000)}s)`
-                            : m.state === 'half-open'
-                              ? t('healthHalfOpen')
-                              : t('healthClosed');
-                          const statsText = fill(t('healthStats'), {
-                            lat: m.emaLatencyMs ? `${m.emaLatencyMs}ms` : '--',
-                            hit: m.observedCacheHitRate !== null ? `${Math.round(m.observedCacheHitRate * 100)}%` : '--',
-                            rework: m.executionRuns > 0 ? `${Math.round((m.reworkRate || 0) * 100)}%` : '--',
-                          });
-                          return h('div', { key: m.modelKey, className: 'orch-trace-row' }, [
-                            h('div', { key: 'l', className: 'orch-trace-left' }, [
-                              h('span', { key: 'b', className: hb }, [
-                                h('span', { key: 'd', className: 'orch-dot' }),
-                                hLabel,
-                              ]),
-                              h('span', { key: 'm', className: 'orch-model' }, m.modelKey),
-                            ]),
-                            h('span', {
-                              key: 's',
-                              className: m.lastErrorCode && PERMANENT_ERROR_CODES.has(m.lastErrorCode)
-                                ? 'orch-trace-reason orch-error-code'
-                                : 'orch-trace-reason',
-                            }, m.lastErrorCode ? `${statsText} · ${m.lastErrorCode}` : statsText),
-                          ]);
-                        }),
-                  ])
+              statusSnap?.subagentModelSelectionEnabled === false && formState.routeSubagents?.text === 'true'
+                ? h('div', {
+                    key: 'allowlist-hint',
+                    className: 'orch-row-desc',
+                    style: { color: 'var(--dsw-warning, #b45309)', paddingTop: '2px' },
+                  }, t('routeSubagentsAllowlistHint'))
                 : null,
             ]),
           ],
         }),
 
-        // Disclosure 2: Recent Routing Traces
+        // Disclosure: Recent Routing & Advise Traces
         h('div', { key: 'tr-wrap' }, [
           h('button', {
             key: 'btn',
@@ -1491,9 +1339,11 @@ window.__ModuleLoader__.load({
                   : traces.map((tr, idx) => {
                       const roleBadge = tr.role === 'executor'
                         ? 'orch-badge orch-badge-exec'
-                        : tr.role === 'explorer'
-                          ? 'orch-badge orch-badge-review'
-                          : 'orch-badge orch-badge-plan';
+                        : tr.role === 'advisor' || tr.role === 'explorer'
+                          ? 'orch-badge orch-badge-advisor'
+                          : tr.role === 'baseline'
+                            ? 'orch-badge orch-badge-muted'
+                            : 'orch-badge orch-badge-plan';
                       return h('div', { key: `${tr.ts}-${idx}`, className: 'orch-trace-row' }, [
                         h('div', { key: 'l', className: 'orch-trace-left' }, [
                           h('span', { key: 'b', className: roleBadge }, `${tr.role}${tr.isSubagent ? ':sub' : ''}`),

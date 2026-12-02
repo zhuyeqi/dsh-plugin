@@ -6,7 +6,7 @@ DeepSeek Harness（DSH）社区插件集合，包含多模型智能编排、密�
 
 | 插件 | 包名 | 版本 | 简介 | 文档 |
 |---|---|---|---|---|
-| `dsh-plugin-orchestrator` | `@zhuyeqi/dsh-plugin-orchestrator` | `0.1.0` | 多模型智能编排：Plan→Execute 双阶段切模 + Subagent 自动路由 + Prompt Cache 守卫 | [README](./dsh-plugin-orchestrator/README.md) |
+| `dsh-plugin-orchestrator` | `@zhuyeqi/dsh-plugin-orchestrator` | `0.3.1` | 多模型编排：原生 `/plan` 联动 Strong/Executor 切模 + 强模型子代理顾问升级 + 三级 Subagent 选模引导 | [README](./dsh-plugin-orchestrator/README.md) |
 | `dsh-plugin-key-guard` | `@zhuyeqi/dsh-plugin-key-guard` | `0.5.1` | 密钥安全守卫：出站自动脱敏、入站本地还原，真实 Key 不出本机 | [README](./dsh-plugin-key-guard/README.md) |
 | `dsh-plugin-llm-mmsp` | `@zhuyeqi/dsh-plugin-llm-mmsp` | `0.1.0` | 原生 MMSP LLM 适配器：直连 MMSP 服务端，无需本地桥接代理 | [README](./dsh-plugin-llm-mmsp/README.md) |
 | `dsh-plugin-quote-cn` | `@zhuyeqi/dsh-plugin-quote-cn` | `0.2.0` | A 股行情：设置页自选/指数/分时/K 线 + 模型行情工具 | [README](./dsh-plugin-quote-cn/README.md) |
@@ -52,12 +52,12 @@ dsh plugin --profile web remove @zhuyeqi/<插件目录名>
 
 ### dsh-plugin-orchestrator
 
-多模型智能编排插件：基于 DSH 原生 `agent/request` 钩子，实现主会话 **Plan（强模型）→ Execute（快/低价模型）** 双阶段无缝切模与 **原生 Subagent 自动选模**，在不牺牲决策质量的前提下尽可能节省高价模型 token。
+多模型编排插件：以 DSH 原生 `/plan` 为唯一真实来源，实现 **`/plan` 内 Strong、`/plan` 外 Executor** 的确定性切模，并让执行期的 Executor 在真正卡住时派发强模型原生 Subagent 求助，在不牺牲决策质量的前提下尽可能节省高价模型 token。
 
-- **双阶段协作与自动安全网**：每轮默认由当前会话所选强模型 Planner 定调，调用 `orchestrator_handoff_to_executor` 将重 token 执行循环交接给 Executor；遇主动求助（`orchestrator_escalate_to_planner`）、连续 3 次工具报错、超步数检查点（默认 12 步）或降级链耗尽时自动切回强模型，高风险任务可开启 `requireReview` 终审。
-- **四层 Fail-to-Planner 入口分流**：通过硬前提门禁、一票否决词表与严格正向白名单（可选 `llm-assist`），仅让明确无歧义的延续指令留在 Executor 热缓存，新需求与疑难追问安全回流强模型。
-- **Prompt Cache 成本守卫与能力校验**：结合实测 `usage` 自适应检测缓存支持度，精确权衡切入冷启动税、执行复利与切回/TTL 过期税（不划算时支持同模型降思考档位保缓存），并自动校验图像模态与 `contextWindow`。
-- **可观测状态条与热更新设置**：输入框下方状态条实时展示阶段、生效模型、估算节省并支持一键锁定强模型；设置页支持预设档位、模型快捷填入与全字段免重启热更新。
+- **确定性 `/plan` 联动**：进入 `/plan` 切 Strong 深度规划，批准或退出后确定性停在 Executor；以宿主已提交的 `plan/mode` 为准，回合中排队的切换不会留下错误状态。
+- **强模型顾问升级（Amp Oracle 路线）**：不注册自定义求助工具，全部走原生 `subagent`；仅在执行期、Strong 与 Executor 不同、且会话白名单放行该路由时注入克制提示词，连续 2 次非人为工具报错时追加一次 `<system-reminder>` 提醒。
+- **三级 Subagent 选模引导**：向主模型提供 Explorer / Executor / Strong 三档精确路由（含对齐后的思考档位），由模型按子任务自主选择；严格按会话级 `subagent/model-selection-policy` 白名单过滤，无策略时不注入任何跨模型引导。
+- **可观测与热更新**：Dock 胶囊实时展示阶段、生效模型与顾问开关，支持一键切换原生 `/plan` 与会话锁模；设置页全字段免重启热更新，并提示当前会话是否已记录白名单。
 
 安装：
 
@@ -169,6 +169,28 @@ node smoke-egress.mjs
 cd dsh-plugin-llm-mmsp
 node test/run-tests.mjs
 ```
+
+### 插件集自检脚本
+
+`scripts/plugin-showcase.mjs` 一次性体检本仓库全部插件：静态结构、构建产物新鲜度、在本机 profile 的安装状态，并可选运行各插件自带测试。零依赖、只读、不联网。
+
+```bash
+node scripts/plugin-showcase.mjs              # 静态自检 + 安装状态
+node scripts/plugin-showcase.mjs --tests      # 额外运行各插件自带测试
+node scripts/plugin-showcase.mjs --json       # 机器可读输出
+node scripts/plugin-showcase.mjs --profile desktop   # 换 profile 检查
+```
+
+| 选项 | 说明 |
+|---|---|
+| `--profile <name>` | 检查哪个 DSH profile（默认 `web`），读取 `${DSH_HOME:-~/.dsh}/profiles/<name>` |
+| `--tests` | 运行各插件的测试脚本（`scripts.test` → `test/run-tests.mjs` → `smoke*.mjs`），失败会如实标红 |
+| `--json` | 输出结构化 JSON，便于 CI 或其他工具消费 |
+| `--no-color` | 关闭 ANSI 颜色（非 TTY 时自动关闭） |
+
+退出码：`0` 全部通过；`1` 有静态检查失败，或 `--tests` 下有测试失败；`2` 参数错误。
+
+自检覆盖的静态项：`package.json` 合法性、`cordis.patch.yml` 是否声明自身包名、`icon.svg` / 双语 `locale` / `README` 是否齐全、入口文件是否存在、`lib/` 产物是否早于其源码（按 sourcemap 精确比对）、profile 内是否已 `link:` 安装且指向本仓库。
 
 ## 故障排查
 

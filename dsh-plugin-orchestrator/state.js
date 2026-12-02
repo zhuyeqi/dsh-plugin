@@ -1,42 +1,61 @@
 /**
- * Orchestrator runtime state machine, circuit-breaker health integration,
- * and v1/v2 -> v3 cross-restart hydration.
+ * Orchestrator runtime state machine and v1–v4 -> v5 cross-restart hydration.
  *
  * Pure ESM with zero DSH package dependencies so unit tests run directly in Node.
  * @module dsh-plugin-orchestrator/state
  */
 
-import { createHealthTracker } from './health.js';
-
 const MAX_TRACES = 15;
 const MAX_PERSISTED_SESSIONS = 100;
 const SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const VALID_PHASES = new Set(['idle', 'plan', 'execute', 'escalated']);
+const VALID_PHASES = new Set(['idle', 'plan', 'execute']);
 
 /**
- * Normalize the 15 flat configuration fields.
- * Unknown/legacy fields in user config are safely ignored.
+ * Shipped DSH presets that intentionally omit plan-mode, subagent delegation, and external prompt
+ * sections (`persona.complete: true`). Orchestrator stays hands-off on these presets.
+ */
+export const UNSUPPORTED_MAIN_PRESETS = new Set(['minimal']);
+
+export function isSupportedMainPreset(presetId) {
+  if (typeof presetId !== 'string') return true;
+  const normalized = presetId.trim().toLowerCase();
+  if (!normalized) return true;
+  return !UNSUPPORTED_MAIN_PRESETS.has(normalized);
+}
+
+/**
+ * Normalize the flat configuration fields.
+ * Legacy fields in user config (e.g. defaultMode, maxAdvisePerTurn, circuitBreaker) are safely migrated or ignored.
  */
 export function resolveEffectiveRules(rawRules = {}) {
+  let adviseEnabled = true;
+  if (typeof rawRules.adviseEnabled === 'boolean') {
+    adviseEnabled = rawRules.adviseEnabled;
+  } else if (rawRules.defaultMode === 'plan-executor') {
+    adviseEnabled = false;
+  }
+
   return {
     enabled: rawRules.enabled !== false,
+    adviseEnabled,
+    plannerProvider: str(rawRules.plannerProvider),
+    plannerModel: str(rawRules.plannerModel),
+    plannerReasoningEffort: str(rawRules.plannerReasoningEffort),
     executorProvider: str(rawRules.executorProvider),
     executorModel: str(rawRules.executorModel),
     executorReasoningEffort: str(rawRules.executorReasoningEffort, 'auto-low'),
-    executorFallbacks: Array.isArray(rawRules.executorFallbacks)
-      ? rawRules.executorFallbacks.map((s) => str(s)).filter(Boolean)
-      : [],
     explorerProvider: str(rawRules.explorerProvider),
     explorerModel: str(rawRules.explorerModel),
     explorerReasoningEffort: str(rawRules.explorerReasoningEffort, 'off'),
-    plannerReasoningEffort: str(rawRules.plannerReasoningEffort),
-    adaptiveEffort: rawRules.adaptiveEffort !== false,
-    circuitBreaker: rawRules.circuitBreaker !== false,
     routeSubagents: rawRules.routeSubagents !== false,
-    overrideExplicitSubagentModel: rawRules.overrideExplicitSubagentModel === true,
-    maxExecuteSteps: posInt(rawRules.maxExecuteSteps, 10, 1, 100),
-    maxConsecutiveErrors: posInt(rawRules.maxConsecutiveErrors, 2, 1, 20),
   };
+}
+
+export function normalizeAdviseOverride(value, legacyModeOverride = undefined) {
+  if (typeof value === 'boolean') return value;
+  if (legacyModeOverride === 'plan-executor') return false;
+  if (legacyModeOverride === 'advise-executor') return true;
+  return null;
 }
 
 function str(value, fallback = '') {
@@ -53,8 +72,9 @@ function normalizePhase(rawPhase, nativePlanActive) {
   if (nativePlanActive) return 'plan';
   if (rawPhase === 'plan') return 'idle';
   if (VALID_PHASES.has(rawPhase)) return rawPhase;
-  if (rawPhase === 'plan-review') return 'escalated';
-  if (rawPhase === 'adaptive-burst') return 'idle';
+  if (rawPhase === 'escalated' || rawPhase === 'plan-review' || rawPhase === 'adaptive-burst') {
+    return 'idle';
+  }
   return 'idle';
 }
 
@@ -64,21 +84,12 @@ function createSessionRecord(sessionId, meta = {}) {
     isSubagent: meta.origin === 'subagent' || meta.isSubagent === true,
     parentSession: typeof meta.parentSession === 'string' ? meta.parentSession : undefined,
     agentPreset: typeof meta.agentPreset === 'string' ? meta.agentPreset : undefined,
+    adviseOverride: normalizeAdviseOverride(meta.adviseOverride, meta.modeOverride),
     nativePlanActive: meta.nativePlanActive === true,
     phase: meta.nativePlanActive === true ? 'plan' : 'idle',
     locked: false,
-    executeSteps: 0,
     consecutiveToolErrors: 0,
-    effortBumpedOnError: false,
-    fallbackIndex: 0,
-    fallbackAttemptsThisTurn: 0,
-    stepRetryCount: 0,
-    lastStepKey: '',
-    stepStartedAt: 0,
-    lastTurn: null,
-    // Turn whose executor run outcome was already recorded; persisted so a
-    // restart cannot double-count the same turn.
-    lastExecuteOutcomeTurn: null,
+    adviseNudgedThisStreak: false,
     baselineTarget: null,
     activeTarget: null,
     lastDecisionReason: '',
@@ -90,26 +101,21 @@ function createSessionRecord(sessionId, meta = {}) {
 function hydrateSessionRecord(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.sessionId !== 'string' || !raw.sessionId) return null;
   const nativePlanActive = raw.nativePlanActive === true;
-  const s = createSessionRecord(raw.sessionId, { isSubagent: false, nativePlanActive });
+  const s = createSessionRecord(raw.sessionId, {
+    isSubagent: false,
+    agentPreset: raw.agentPreset,
+    nativePlanActive,
+    adviseOverride: raw.adviseOverride,
+    modeOverride: raw.modeOverride,
+  });
   s.phase = normalizePhase(raw.phase, nativePlanActive);
   s.locked = raw.locked === true;
-  s.executeSteps = posInt(raw.executeSteps, 0, 0, 1000);
   s.consecutiveToolErrors = posInt(raw.consecutiveToolErrors, 0, 0, 100);
-  s.effortBumpedOnError = raw.effortBumpedOnError === true;
-  s.fallbackIndex = posInt(raw.fallbackIndex, 0, 0, 50);
-  s.fallbackAttemptsThisTurn = posInt(raw.fallbackAttemptsThisTurn, 0, 0, 50);
+  s.adviseNudgedThisStreak = raw.adviseNudgedThisStreak === true;
   s.baselineTarget = raw.baselineTarget && typeof raw.baselineTarget === 'object' ? { ...raw.baselineTarget } : null;
   s.activeTarget = raw.activeTarget && typeof raw.activeTarget === 'object' ? { ...raw.activeTarget } : null;
   s.lastDecisionReason = typeof raw.lastDecisionReason === 'string' ? raw.lastDecisionReason : '';
   s.lastDecision = raw.lastDecision && typeof raw.lastDecision === 'object' ? raw.lastDecision : null;
-  s.lastExecuteOutcomeTurn = Number.isSafeInteger(raw.lastExecuteOutcomeTurn) && raw.lastExecuteOutcomeTurn >= 0
-    ? raw.lastExecuteOutcomeTurn
-    : null;
-  s.lastTurn = s.lastExecuteOutcomeTurn;
-  // v3 repair: `execute` always carries an executor target. A persisted planner
-  // target there is the fingerprint of a /plan exit that committed the phase
-  // before `agent.model.select()` threw ("session append cannot reenter"), from
-  // before the selection moved out of the append publication.
   if (s.phase === 'execute' && s.activeTarget?.role === 'planner') {
     s.phase = 'idle';
     if (!s.lastDecisionReason) s.lastDecisionReason = 'repair:planner-target-in-execute';
@@ -130,11 +136,6 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     if (typeof onChange === 'function') onChange();
   }
 
-  const health = createHealthTracker({
-    initialSnapshot: initialSnapshot?.modelHealth ?? null,
-    onChange: notify,
-  });
-
   if (initialSnapshot && typeof initialSnapshot === 'object') {
     if (Array.isArray(initialSnapshot.traces)) {
       traces = initialSnapshot.traces.slice(0, MAX_TRACES).map((tr) => ({
@@ -145,6 +146,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
         target: tr.target,
         reason: tr.reason,
         action: tr.action,
+        ...(tr.usage ? { usage: { ...tr.usage } } : {}),
       }));
     }
     if (Array.isArray(initialSnapshot.sessions)) {
@@ -167,7 +169,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     } else {
       if (meta.origin === 'subagent' || meta.isSubagent === true) record.isSubagent = true;
       if (typeof meta.parentSession === 'string') record.parentSession = meta.parentSession;
-      if (typeof meta.agentPreset === 'string') record.agentPreset = meta.agentPreset;
+      if (!record.agentPreset && typeof meta.agentPreset === 'string') record.agentPreset = meta.agentPreset;
     }
     if (!record.isSubagent) activeMainSessionId = sessionId;
     record.lastUpdatedAt = Date.now();
@@ -190,15 +192,42 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     return false;
   }
 
+  function isAdviseEnabled(sessionId, rules) {
+    const s = sessionId ? sessions.get(sessionId) : undefined;
+    if (typeof s?.adviseOverride === 'boolean') return s.adviseOverride;
+    return rules?.adviseEnabled !== false;
+  }
+
+  function setSessionAdvise(sessionId, enabled) {
+    const s = getOrCreateSession(sessionId);
+    s.adviseOverride = typeof enabled === 'boolean' ? enabled : null;
+    s.lastUpdatedAt = Date.now();
+    notify();
+    return s;
+  }
+
+  function commitMainPhase(sessionId, { phase, nativePlanActive = undefined, reason = undefined } = {}) {
+    const s = getOrCreateSession(sessionId);
+    if (typeof nativePlanActive === 'boolean') {
+      s.nativePlanActive = nativePlanActive;
+    }
+    if (VALID_PHASES.has(phase)) {
+      s.phase = phase;
+    }
+    if (typeof reason === 'string') {
+      s.lastDecisionReason = reason;
+    }
+    s.lastUpdatedAt = Date.now();
+    notify();
+    return s;
+  }
+
   function enterNativePlan(sessionId, reason = 'native-plan:enter') {
     const s = getOrCreateSession(sessionId);
     s.nativePlanActive = true;
     s.phase = 'plan';
-    s.executeSteps = 0;
     s.consecutiveToolErrors = 0;
-    s.effortBumpedOnError = false;
-    s.fallbackIndex = 0;
-    s.lastExecuteOutcomeTurn = null;
+    s.adviseNudgedThisStreak = false;
     s.lastDecisionReason = reason;
     s.lastUpdatedAt = Date.now();
     notify();
@@ -209,11 +238,8 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     const s = getOrCreateSession(sessionId);
     s.nativePlanActive = false;
     s.phase = switched ? 'execute' : 'idle';
-    s.executeSteps = 0;
     s.consecutiveToolErrors = 0;
-    s.effortBumpedOnError = false;
-    s.fallbackIndex = 0;
-    if (switched) s.lastExecuteOutcomeTurn = null;
+    s.adviseNudgedThisStreak = false;
     s.lastDecisionReason = reason;
     s.lastUpdatedAt = Date.now();
     notify();
@@ -240,32 +266,15 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     return s;
   }
 
-  function escalateToPlanner(sessionId, reason = 'escalated') {
-    const s = getOrCreateSession(sessionId);
-    s.phase = 'escalated';
-    s.executeSteps = 0;
-    s.fallbackIndex = 0;
-    s.effortBumpedOnError = false;
-    s.lastDecisionReason = reason;
-    s.lastUpdatedAt = Date.now();
-    notify();
-    return s;
-  }
-
   function onNewUserTurn(sessionId, { nativePlanActive } = {}) {
     const s = getOrCreateSession(sessionId);
     if (typeof nativePlanActive === 'boolean') {
       s.nativePlanActive = nativePlanActive;
     }
-    s.fallbackIndex = 0;
-    s.fallbackAttemptsThisTurn = 0;
-    s.stepRetryCount = 0;
-    s.lastStepKey = '';
     s.consecutiveToolErrors = 0;
-    s.effortBumpedOnError = false;
-    s.executeSteps = 0;
-    s.lastExecuteOutcomeTurn = null;
-    s.phase = s.nativePlanActive ? 'plan' : 'idle';
+    s.adviseNudgedThisStreak = false;
+    // Keep `execute` across non-/plan follow-up turns (Claude Code opusplan semantics).
+    s.phase = s.nativePlanActive ? 'plan' : s.phase;
     s.lastUpdatedAt = Date.now();
     notify();
     return s;
@@ -280,7 +289,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
       s.consecutiveToolErrors += 1;
     } else {
       s.consecutiveToolErrors = 0;
-      s.effortBumpedOnError = false;
+      s.adviseNudgedThisStreak = false;
     }
     s.lastUpdatedAt = Date.now();
     notify();
@@ -289,13 +298,47 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     };
   }
 
+  function markAdviseNudged(sessionId) {
+    const s = getSession(sessionId);
+    if (!s || s.isSubagent) return false;
+    s.adviseNudgedThisStreak = true;
+    s.lastUpdatedAt = Date.now();
+    notify();
+    return true;
+  }
+
+  function setSessionPreset(sessionId, agentPreset) {
+    if (!sessionId || typeof agentPreset !== 'string') return null;
+    const clean = agentPreset.trim();
+    if (!clean) return null;
+    const s = getOrCreateSession(sessionId, { agentPreset: clean });
+    if (s.agentPreset !== clean) {
+      s.agentPreset = clean;
+      s.lastUpdatedAt = Date.now();
+      notify();
+    }
+    return s;
+  }
+
   function setSessionLock(sessionId, locked) {
     const s = getOrCreateSession(sessionId);
     s.locked = Boolean(locked);
     if (s.locked) {
-      s.effortBumpedOnError = false;
       s.lastDecisionReason = 'bypass:session-locked';
     }
+    s.lastUpdatedAt = Date.now();
+    notify();
+    return s;
+  }
+
+  function setBaselineTarget(sessionId, target) {
+    const s = getSession(sessionId);
+    if (!s || s.isSubagent || !target?.provider || !target?.model) return null;
+    s.baselineTarget = {
+      provider: target.provider,
+      model: target.model,
+      ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
+    };
     s.lastUpdatedAt = Date.now();
     notify();
     return s;
@@ -310,6 +353,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
       target: entry.target,
       reason: entry.reason,
       action: entry.action,
+      ...(entry.usage ? { usage: { ...entry.usage } } : {}),
     });
     if (traces.length > MAX_TRACES) traces = traces.slice(0, MAX_TRACES);
     notify();
@@ -319,48 +363,47 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     const persistedSessions = [];
     for (const s of sessions.values()) {
       if (s.isSubagent) continue;
-      if (!s.locked && now - s.lastUpdatedAt > SESSION_RETENTION_MS) continue;
+      if (!s.locked && s.adviseOverride === null && now - s.lastUpdatedAt > SESSION_RETENTION_MS) continue;
       persistedSessions.push({
         sessionId: s.sessionId,
+        ...(s.agentPreset ? { agentPreset: s.agentPreset } : {}),
+        adviseOverride: s.adviseOverride,
         nativePlanActive: s.nativePlanActive,
         phase: s.phase,
         locked: s.locked,
-        executeSteps: s.executeSteps,
         consecutiveToolErrors: s.consecutiveToolErrors,
-        effortBumpedOnError: s.effortBumpedOnError,
-        fallbackIndex: s.fallbackIndex,
-        fallbackAttemptsThisTurn: s.fallbackAttemptsThisTurn,
+        adviseNudgedThisStreak: s.adviseNudgedThisStreak,
         baselineTarget: s.baselineTarget,
         activeTarget: s.activeTarget,
         lastDecisionReason: s.lastDecisionReason,
         lastDecision: s.lastDecision,
-        lastExecuteOutcomeTurn: s.lastExecuteOutcomeTurn,
         lastUpdatedAt: s.lastUpdatedAt,
       });
     }
     persistedSessions.sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt);
 
     return {
-      schemaVersion: 3,
+      schemaVersion: 5,
       savedAt: now,
       activeMainSessionId,
       traces: traces.slice(0, MAX_TRACES),
-      modelHealth: health.serialize(now),
       sessions: persistedSessions.slice(0, MAX_PERSISTED_SESSIONS),
     };
   }
 
-  function formatSessionSummary(s) {
+  function formatSessionSummary(s, rules) {
     if (!s) return null;
     return {
       sessionId: s.sessionId,
       isSubagent: s.isSubagent,
+      ...(s.agentPreset ? { agentPreset: s.agentPreset } : {}),
+      presetSupported: s.isSubagent ? true : isSupportedMainPreset(s.agentPreset),
+      adviseOverride: s.adviseOverride,
+      adviseEnabled: isAdviseEnabled(s.sessionId, rules),
       nativePlanActive: s.nativePlanActive,
       phase: s.phase,
       locked: s.locked,
-      executeSteps: s.executeSteps,
       consecutiveToolErrors: s.consecutiveToolErrors,
-      effortBumpedOnError: s.effortBumpedOnError,
       baselineTarget: s.baselineTarget,
       activeTarget: s.activeTarget,
       lastDecisionReason: s.lastDecisionReason,
@@ -381,7 +424,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
 
     const mainSessions = [];
     for (const s of sessions.values()) {
-      if (!s.isSubagent) mainSessions.push(formatSessionSummary(s));
+      if (!s.isSubagent) mainSessions.push(formatSessionSummary(s, rules));
     }
     mainSessions.sort((a, b) => b.lastUpdatedAt - a.lastUpdatedAt);
 
@@ -389,40 +432,43 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
       enabled: rules.enabled,
       configured: Boolean(rules.executorProvider && rules.executorModel),
       activeSessionId: activeMainSessionId,
-      session: sessionRecord ? formatSessionSummary(sessionRecord) : null,
+      session: sessionRecord ? formatSessionSummary(sessionRecord, rules) : null,
       sessions: mainSessions.slice(0, 10),
-      modelHealth: health.getHealthSummary(),
       traces: traces.slice(0, MAX_TRACES),
       availableModels,
       rules: {
+        adviseEnabled: rules.adviseEnabled,
+        plannerTarget: rules.plannerProvider && rules.plannerModel
+          ? `${rules.plannerProvider}/${rules.plannerModel}`
+          : '',
         executorTarget: rules.executorProvider && rules.executorModel
           ? `${rules.executorProvider}/${rules.executorModel}`
           : '',
         explorerTarget: rules.explorerProvider && rules.explorerModel
           ? `${rules.explorerProvider}/${rules.explorerModel}`
           : '',
-        adaptiveEffort: rules.adaptiveEffort,
-        circuitBreaker: rules.circuitBreaker,
         routeSubagents: rules.routeSubagents,
-        maxExecuteSteps: rules.maxExecuteSteps,
-        maxConsecutiveErrors: rules.maxConsecutiveErrors,
       },
     };
   }
 
   return {
-    health,
     getOrCreateSession,
     getSession,
     getActiveSessionId,
     disposeSession,
+    isAdviseEnabled,
+    setSessionAdvise,
+    commitMainPhase,
     enterNativePlan,
     exitNativePlan,
     syncNativePlan,
-    escalateToPlanner,
     onNewUserTurn,
     recordToolOutcome,
+    markAdviseNudged,
+    setSessionPreset,
     setSessionLock,
+    setBaselineTarget,
     pushTrace,
     serialize,
     getStatusSnapshot,
