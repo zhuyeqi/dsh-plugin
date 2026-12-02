@@ -221,6 +221,16 @@ export function createAdviseController({
     };
   }
 
+  function isStrongDistinctFromExecutor(session, rules) {
+    const strong = resolveStrongTarget(session, rules, session?.baselineTarget);
+    if (!strong) return true;
+    if (strong.provider === rules.executorProvider && strong.model === rules.executorModel) {
+      const strongEffort = rules.plannerReasoningEffort || strong.reasoningEffort || 'auto-high';
+      if (strongEffort === rules.executorReasoningEffort) return false;
+    }
+    return true;
+  }
+
   function shouldEnableAdvise(agent) {
     if (!agent?.id) return false;
     const rules = getRules();
@@ -233,12 +243,7 @@ export function createAdviseController({
     if (session.nativePlanActive || session.phase === 'plan') return false;
     if (!state.isAdviseEnabled(session.sessionId, rules)) return false;
 
-    const strong = resolveStrongTarget(session, rules, session.baselineTarget);
-    if (strong && strong.provider === rules.executorProvider && strong.model === rules.executorModel) {
-      const strongEffort = rules.plannerReasoningEffort || strong.reasoningEffort || 'auto-high';
-      if (strongEffort === rules.executorReasoningEffort) return false;
-    }
-    return true;
+    return isStrongDistinctFromExecutor(session, rules);
   }
 
   /**
@@ -439,6 +444,7 @@ export function createAdviseController({
     if (!subagent?.supportsExplicitModel) return false;
     const rules = getRules();
     const session = state.getSession(agent.id);
+    if (!isStrongDistinctFromExecutor(session, rules)) return false;
     const strong = resolveStrongWithEffort(session, rules);
     if (!strong) return false;
     const executeRoute = rules.executorProvider && rules.executorModel

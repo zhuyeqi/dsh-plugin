@@ -216,35 +216,64 @@ function toSelectionObject(target) {
 }
 
 /**
- * Resolve the Agent's current preset.
+ * Find the first (or last, when `fromEnd` is true) event of `type` in a DSH Session log.
  *
- * `session.header` is frozen creation metadata, so a preset selected later in the Session never
- * reaches it. Prefer the tracked state record (updated from every `agent-preset/selected` event);
- * on cold start (before the plugin has tracked the Session), scan the Session's own log before
- * falling back to the creation header.
+ * Prefers `snapshotEvents()` — DSH caches it and includes the fork-inherited prefix, matching how
+ * `SessionProjection` folds events — falling back to `ownEvents()` / `eventAt()`.
  */
-function readAgentPresetId(agent, trackedPreset = undefined) {
-  if (typeof trackedPreset === 'string' && trackedPreset.trim()) return trackedPreset.trim();
+export function findSessionEvent(session, type, { fromEnd = false } = {}) {
+  if (!session || !type) return null;
   try {
-    const session = agent?.session;
-    if (session && typeof session.ownEvents === 'function') {
-      const events = session.ownEvents();
-      for (let i = events.length - 1; i >= 0; i -= 1) {
-        const ev = events[i];
-        if (ev?.type === 'agent-preset/selected' && typeof ev.data?.agentPreset === 'string' && ev.data.agentPreset.trim()) {
-          return ev.data.agentPreset.trim();
+    const events = typeof session.snapshotEvents === 'function'
+      ? session.snapshotEvents()
+      : typeof session.ownEvents === 'function'
+        ? session.ownEvents()
+        : null;
+    if (Array.isArray(events)) {
+      if (fromEnd) {
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+          if (events[i]?.type === type) return events[i];
+        }
+      } else {
+        for (let i = 0; i < events.length; i += 1) {
+          if (events[i]?.type === type) return events[i];
         }
       }
-    } else if (session && typeof session.eventAt === 'function' && typeof session.seq === 'number') {
-      for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
-        const ev = session.eventAt(seq);
-        if (ev?.type === 'agent-preset/selected' && typeof ev.data?.agentPreset === 'string' && ev.data.agentPreset.trim()) {
-          return ev.data.agentPreset.trim();
+      return null;
+    }
+    if (typeof session.eventAt === 'function' && typeof session.seq === 'number') {
+      if (fromEnd) {
+        for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+          const ev = session.eventAt(seq);
+          if (ev?.type === type) return ev;
+        }
+      } else {
+        for (let seq = 0; seq < session.seq; seq += 1) {
+          const ev = session.eventAt(seq);
+          if (ev?.type === type) return ev;
         }
       }
     }
   } catch {
-    // Fall back to creation metadata when the session log is unreadable.
+    // Unreadable log: callers treat null as absent.
+  }
+  return null;
+}
+
+/**
+ * Resolve the Agent's current preset.
+ *
+ * `session.header` is frozen creation metadata, so a preset selected later in the Session never
+ * reaches it. Prefer the tracked state record (updated from every `agent-preset/selected` event);
+ * on cold start (before the plugin has tracked the Session), scan the Session log for the latest
+ * `agent-preset/selected` (matching DSH's `agentPresetProjectionDefinition`) before falling back
+ * to the creation header.
+ */
+function readAgentPresetId(agent, trackedPreset = undefined) {
+  if (typeof trackedPreset === 'string' && trackedPreset.trim()) return trackedPreset.trim();
+  const ev = findSessionEvent(agent?.session, 'agent-preset/selected', { fromEnd: true });
+  if (typeof ev?.data?.agentPreset === 'string' && ev.data.agentPreset.trim()) {
+    return ev.data.agentPreset.trim();
   }
   const raw = agent?.session?.header?.agentPreset ?? agent?.options?.agentPreset;
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;

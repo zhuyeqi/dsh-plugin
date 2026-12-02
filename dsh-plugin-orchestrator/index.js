@@ -13,7 +13,7 @@ import z from '@deepseek-ai/schemastery';
 
 import { createOrchestratorState, resolveEffectiveRules } from './state.js';
 import { createStatePersistence, resolveDefaultStatePath } from './persistence.js';
-import { createRouter } from './router.js';
+import { createRouter, findSessionEvent } from './router.js';
 import { createAdviseController, isToolResultError } from './advise.js';
 import { mountOrchestratorRoutes } from './routes.js';
 
@@ -170,9 +170,9 @@ export function apply(ctx, config) {
 
   /**
    * Read the Session's durable `subagent/model-selection-policy` — the same log-only event
-   * `@deepseek-ai/dsh-tool-subagent` folds to authorize explicit child routes. That package keeps
-   * the reader private, so this scans the Session's own log (the one authoritative copy) rather
-   * than asking a service that exposes no allowlist accessor.
+   * `@deepseek-ai/dsh-tool-subagent` folds to authorize explicit child routes. DSH's
+   * `subagentModelSelectionProjectionDefinition` keeps the first recorded policy across the full
+   * Session log (including fork-inherited events), so scan forward via `snapshotEvents()`.
    *
    * @returns the exact allowed routes, or `undefined` when the Session has no policy.
    */
@@ -184,30 +184,8 @@ export function apply(ctx, config) {
       return cached === null ? undefined : cached;
     }
 
-    let routes = null;
-    try {
-      const session = agent?.session;
-      if (session && typeof session.ownEvents === 'function') {
-        const events = session.ownEvents();
-        for (let i = events.length - 1; i >= 0; i -= 1) {
-          if (events[i]?.type === 'subagent/model-selection-policy') {
-            routes = normalizeAllowedRoutes(events[i].data?.allowedModels);
-            break;
-          }
-        }
-      } else if (session && typeof session.eventAt === 'function' && typeof session.seq === 'number') {
-        for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
-          const event = session.eventAt(seq);
-          if (event?.type === 'subagent/model-selection-policy') {
-            routes = normalizeAllowedRoutes(event.data?.allowedModels);
-            break;
-          }
-        }
-      }
-    } catch {
-      // An unreadable log leaves the policy unknown, which must stay restrictive.
-      routes = null;
-    }
+    const event = findSessionEvent(agent?.session, 'subagent/model-selection-policy');
+    const routes = event ? normalizeAllowedRoutes(event.data?.allowedModels) : null;
 
     sessionSubagentRoutes.set(sessionId, routes);
     return routes === null ? undefined : routes;

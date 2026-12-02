@@ -2255,6 +2255,63 @@ async function runTests() {
       assert.equal(coldPresetHost.sections[0].text({ agent: coldPresetAgent }), '', 'cold-start minimal bypasses guidance');
       coldPresetHost.dispose();
 
+      // 4c. Strong == Executor (same model & effort): advisor is inactive and status reports unavailable.
+      freshStateFile();
+      const sameTierAgent = makeDsh02Agent('policy-4c', {
+        provider: 'fast',
+        model: 'flash',
+        agentPreset: 'standard',
+        allowedModels: [{ provider: 'fast', model: 'flash' }],
+        tools: { subagent: { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } } },
+      });
+      const sameTierHost = buildHost(makeRules({
+        adviseEnabled: true,
+        plannerProvider: 'fast',
+        plannerModel: 'flash',
+        plannerReasoningEffort: 'low',
+        executorProvider: 'fast',
+        executorModel: 'flash',
+        executorReasoningEffort: 'low',
+      }), [sameTierAgent]);
+      await sameTierHost.emitAgentCreated(sameTierAgent);
+      const sameTierStatus = await mockHttpCall(sameTierHost.routes, {
+        url: '/orchestrator/status?sessionId=policy-4c',
+      });
+      assert.equal(sameTierStatus.json.session.subagentAvailable, false, 'advisor unavailable when Strong matches Executor');
+      sameTierHost.dispose();
+
+      // 4d. Forked Session: `snapshotEvents()` includes inherited prefix; policy keeps first event (immutable),
+      //     while `agent-preset/selected` keeps last event.
+      freshStateFile();
+      const forkedEvents = [
+        { seq: 0, type: 'subagent/model-selection-policy', data: { allowedModels: [{ provider: 'tiny', model: 'nano' }] } },
+        { seq: 1, type: 'subagent/model-selection-policy', data: { allowedModels: [{ provider: 'strong', model: 'opus' }] } },
+        { seq: 2, type: 'agent-preset/selected', data: { agentPreset: 'standard' } },
+      ];
+      const forkedAgent = {
+        id: 'policy-4d',
+        options: { provider: 'tx', model: 'kimi-k3.1-pro', agentPreset: 'minimal' },
+        ctx: {
+          tools: {
+            get: () => ({ parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }),
+          },
+        },
+        model: { current: () => ({ provider: 'tx', model: 'kimi-k3.1-pro' }), select: () => {} },
+        session: {
+          id: 'policy-4d',
+          header: { origin: 'user', agentPreset: 'minimal' },
+          deriveMessages: () => [],
+          snapshotEvents: () => forkedEvents,
+          ownEvents: () => [],
+        },
+      };
+      const forkedHost = buildHost(config(), [forkedAgent]);
+      await forkedHost.emitAgentCreated(forkedAgent);
+      const forkedSection = forkedHost.sections[0].text({ agent: forkedAgent });
+      assert.match(forkedSection, /model: "nano"/, 'forked session inherits first policy via snapshotEvents()');
+      assert.doesNotMatch(forkedSection, /model: "opus"/, 'second policy event is ignored (first policy wins)');
+      forkedHost.dispose();
+
       // 5. Locking restores the baseline route and labels the decision `baseline`, not `planner`.
       freshStateFile();
       const lockAgent = makeDsh02Agent('policy-5', {
