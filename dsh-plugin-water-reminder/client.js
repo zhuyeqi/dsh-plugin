@@ -9,13 +9,13 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------
     const DICTS = {
       en: {
-        'dock.cups': 'cups today',
-        'dock.next': 'Next reminder',
-        'dock.due': 'Time to drink water!',
-        'dock.paused': 'Paused',
-        'dock.drink': '+1 cup',
-        'dock.pause': 'Pause',
-        'dock.resume': 'Resume',
+        'chip.cups': 'Water today',
+        'chip.next': 'Next reminder',
+        'chip.due': 'Time to drink',
+        'chip.paused': 'Paused',
+        'chip.drink': 'Drink a cup (+1)',
+        'chip.pause': 'Pause reminders',
+        'chip.resume': 'Resume reminders',
         'overlay.title': 'Time to drink water 💧',
         'overlay.body': 'One cup now keeps you sharp. Today:',
         'overlay.done': 'Done, +1 cup',
@@ -25,13 +25,13 @@ window.__ModuleLoader__.load({
         'notified.body': 'The reminder card is waiting in the app.',
       },
       zh: {
-        'dock.cups': '今日喝水',
-        'dock.next': '下次提醒',
-        'dock.due': '该喝水啦！',
-        'dock.paused': '已暂停',
-        'dock.drink': '+一杯',
-        'dock.pause': '暂停',
-        'dock.resume': '继续',
+        'chip.cups': '今日喝水',
+        'chip.next': '下次提醒',
+        'chip.due': '该喝水啦',
+        'chip.paused': '已暂停',
+        'chip.drink': '喝一杯（+1）',
+        'chip.pause': '暂停提醒',
+        'chip.resume': '继续提醒',
         'overlay.title': '该喝水啦 💧',
         'overlay.body': '现在来一杯，保持状态。今日进度：',
         'overlay.done': '喝好了，+一杯',
@@ -234,50 +234,92 @@ window.__ModuleLoader__.load({
       }),
     );
 
+    // Pause / resume glyphs: the same 12px optical size as the dock's text, so
+    // the toggle reads as a control inside one reading line instead of as a
+    // second labelled button.
+    const ICON_PAUSE = h(
+      'svg',
+      { viewBox: '0 0 12 12', width: 12, height: 12, 'aria-hidden': true, focusable: false },
+      h('rect', { x: 2.5, y: 2, width: 2.4, height: 8, rx: 1, fill: 'currentColor' }),
+      h('rect', { x: 7.1, y: 2, width: 2.4, height: 8, rx: 1, fill: 'currentColor' }),
+    );
+    const ICON_RESUME = h(
+      'svg',
+      { viewBox: '0 0 12 12', width: 12, height: 12, 'aria-hidden': true, focusable: false },
+      h('path', { d: 'M3.4 1.7 10 6l-6.6 4.3z', fill: 'currentColor' }),
+    );
+
     // ------------------------------------------------------------------
-    // Composer dock widget: today's cups, countdown, quick actions.
+    // Composer chip: today's cups, next reminder, quick actions.
+    //
+    // This entry lives in the composer tool row's LEFT group
+    // (`conversation.input.left`), not in `conversation.composer.dock`: that
+    // dock line is one fixed row shared with the host statistics pills, the
+    // orchestrator dock and the context meter, and adding a fourth reading to
+    // it drove everything into ellipses. The tool row wraps its trailing
+    // group instead of squeezing, and 13px/28px controls match the chips it
+    // sits next to (`+ attach`, Plan mode).
+    //
+    // Reading order is `drop · cups · status`, then the two controls: `+1`
+    // and the pause toggle. The reading is not clickable — the button next to
+    // it is — so a stray click on the number never records a cup.
     // ------------------------------------------------------------------
-    function DockWidget() {
+    function WaterChip() {
       const t = useT();
       const s = useWater();
       const cups = s.cups[todayKey()] || 0;
       const goal = s.goal;
-      const pct = Math.min(100, Math.round((cups / goal) * 100));
 
-      let nextLabel;
+      let statusText;
+      let statusTitle;
       if (!s.enabled) {
-        nextLabel = t('dock.paused');
+        statusText = t('chip.paused');
+        statusTitle = t('chip.paused');
       } else if (s.due) {
-        nextLabel = t('dock.due');
+        statusText = t('chip.due');
+        statusTitle = t('chip.due');
       } else {
         const remaining = Math.max(0, s.nextAt - s.now);
         const mm = String(Math.floor(remaining / 60000)).padStart(2, '0');
         const ss = String(Math.floor((remaining % 60000) / 1000)).padStart(2, '0');
-        nextLabel = `${t('dock.next')} ${mm}:${ss}`;
+        statusText = `${mm}:${ss}`;
+        statusTitle = `${t('chip.next')} ${mm}:${ss}`;
       }
 
       return h(
         'div',
-        { className: 'water-dock' },
+        {
+          className: `water-chip${s.enabled ? '' : ' water-chip-off'}`,
+          role: 'group',
+          'aria-label': `${t('chip.cups')} ${cups}/${goal}`,
+          title: `${t('chip.cups')} ${cups}/${goal} · ${statusTitle}`,
+        },
         h(StyleBlock),
-        h('span', { className: 'water-dock-icon', 'aria-hidden': true }, ICON_DROP),
-        h('span', { className: 'water-dock-cups' }, `${t('dock.cups')} ${cups}/${goal}`),
         h(
           'span',
-          { className: 'water-dock-bar', 'aria-hidden': true },
-          h('span', { className: 'water-dock-bar-fill', style: { width: `${pct}%` } }),
+          { className: 'water-chip-read' },
+          h('span', { className: 'water-chip-icon', 'aria-hidden': true }, ICON_DROP),
+          h('span', { className: 'water-chip-cups' }, `${cups}/${goal}`),
+          h(
+            'span',
+            { className: `water-chip-status${s.enabled && s.due ? ' water-chip-status-due' : ''}`, title: statusTitle },
+            statusText,
+          ),
         ),
-        h('span', { className: `water-dock-next${s.enabled && s.due ? ' water-dock-next-due' : ''}` }, nextLabel),
         h('button', {
-          className: 'water-dock-btn',
+          className: 'water-chip-btn water-chip-add',
           type: 'button',
+          title: t('chip.drink'),
+          'aria-label': t('chip.drink'),
           onClick: () => { requestNotifyPermission(); store.drink(); },
-        }, t('dock.drink')),
+        }, '+1'),
         h('button', {
-          className: 'water-dock-btn',
+          className: 'water-chip-btn water-chip-toggle',
           type: 'button',
+          title: s.enabled ? t('chip.pause') : t('chip.resume'),
+          'aria-label': s.enabled ? t('chip.pause') : t('chip.resume'),
           onClick: () => store.setEnabled(!s.enabled),
-        }, s.enabled ? t('dock.pause') : t('dock.resume')),
+        }, s.enabled ? ICON_PAUSE : ICON_RESUME),
       );
     }
 
@@ -330,15 +372,18 @@ window.__ModuleLoader__.load({
     }
 
     const CSS = `
-.water-dock{display:flex;align-items:center;gap:8px;padding:4px 10px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.4;max-width:100%;flex-wrap:wrap;}
-.water-dock-icon{display:inline-flex;color:var(--dsw-alias-brand-primary);}
-.water-dock-cups{color:var(--dsw-alias-label-primary);font-weight:500;white-space:nowrap;}
-.water-dock-bar{position:relative;width:64px;height:4px;border-radius:2px;background:var(--dsw-alias-bg-layer-2);overflow:hidden;flex:none;}
-.water-dock-bar-fill{position:absolute;top:0;bottom:0;left:0;border-radius:2px;background:var(--dsw-alias-brand-primary);transition:width .3s ease;}
-.water-dock-next{white-space:nowrap;font-variant-numeric:tabular-nums;}
-.water-dock-next-due{color:var(--dsw-alias-state-warn-primary);font-weight:600;}
-.water-dock-btn{appearance:none;border:1px solid var(--dsw-alias-border-l1);background:transparent;color:var(--dsw-alias-label-primary);border-radius:6px;padding:2px 8px;font-size:12px;cursor:pointer;white-space:nowrap;}
-.water-dock-btn:hover{background:var(--dsw-alias-bg-layer-2);}
+.water-chip{display:inline-flex;align-items:center;flex:none;gap:2px;color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:20px;font-variant-numeric:tabular-nums;white-space:nowrap;}
+.water-chip-read{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 2px 0 8px;}
+.water-chip-icon{display:inline-flex;color:var(--dsw-alias-brand-primary);}
+.water-chip-off .water-chip-icon{color:var(--dsw-alias-label-tertiary);}
+.water-chip-cups{color:var(--dsw-alias-label-primary);font-weight:600;}
+.water-chip-status{color:var(--dsw-alias-label-tertiary);}
+.water-chip-status-due{color:var(--dsw-alias-state-warn-label);font-weight:600;}
+.water-chip-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;flex:none;height:28px;min-width:28px;padding:0 6px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-variant-numeric:inherit;cursor:pointer;white-space:nowrap;}
+@media (hover: hover){.water-chip-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);}}
+.water-chip-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;}
+.water-chip-add{color:var(--dsw-alias-label-primary);font-weight:600;}
+.water-chip-toggle{width:28px;padding:0;}
 .water-overlay{position:fixed;right:20px;bottom:20px;z-index:60;}
 .water-overlay-card{width:300px;max-width:calc(100vw - 40px);padding:14px 16px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);box-shadow:0 8px 28px rgba(0,0,0,.18);}
 @media (prefers-reduced-motion: no-preference){.water-overlay-card{animation:water-overlay-in .25s ease;}}
@@ -392,12 +437,15 @@ window.__ModuleLoader__.load({
           return () => window.clearInterval(id);
         }, 'water-reminder.tick');
 
-        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-          name: 'conversation.composer.dock',
+        // The composer tool row's left group, beside `+ attach` and the Plan
+        // chip — NOT `conversation.composer.dock`, whose single fixed line it
+        // was crowding.
+        ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+          name: 'conversation.input.left',
           id: 'water-reminder',
           order: 5,
           label: 'water-reminder',
-        }, DockWidget));
+        }, WaterChip));
 
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',

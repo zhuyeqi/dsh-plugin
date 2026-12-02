@@ -1,6 +1,6 @@
 {
   "name": "@zhuyeqi/dsh-plugin-water-reminder",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "private": true,
   "type": "module",
   "description": "Periodic drink-water reminder with a daily cup counter below the composer.",
