@@ -1,8 +1,8 @@
 /**
  * Browser half of dsh-plugin-orchestrator (zero internal @deepseek-ai/* UI imports):
- *   1. `conversation.composer.dock` — single-row compact bar with one-click
- *      session advisor toggle (`● Advise` / `○ Advise`), clickable native `/plan`
- *      toggle pill, active model/effort, and compact lock button.
+ *   1. `conversation.input.left` — compact single-row toolbar pill with clickable
+ *      native `/plan` toggle, session advisor toggle (`● Advise` / `○ Advise`),
+ *      and lock button (active model/effort surfaced via tooltip).
  *   2. `settings.section` — 3-role model pickers (optional Strong Planner/Advisor,
  *      Executor, optional Explorer), core/advisor/subagent switches, and recent routing traces.
  */
@@ -460,19 +460,19 @@ window.__ModuleLoader__.load({
     // ---- Native DSH-token CSS ----------------------------------------------
 
     const CSS = `
-.orch-dock{box-sizing:border-box;display:inline-flex;align-items:center;gap:6px;height:28px;padding:3px 8px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.26));border-radius:999px;background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.05));color:var(--dsw-alias-label-secondary,inherit);font:inherit;font-size:12px;line-height:18px;max-width:100%;flex-wrap:nowrap;white-space:nowrap}
-.orch-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-weight:500;font-size:11px;line-height:16px;white-space:nowrap}
+.orch-dock{box-sizing:border-box;display:inline-flex;align-items:center;flex:none;gap:3px;height:26px;padding:2px 4px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.24));border-radius:999px;background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.04));color:var(--dsw-alias-label-secondary,inherit);font:inherit;font-size:11px;line-height:16px;max-width:100%;flex-wrap:nowrap;white-space:nowrap}
+.orch-badge{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-weight:500;font-size:11px;line-height:16px;white-space:nowrap}
 .orch-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
 .orch-badge-plan{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#0284c7) 14%,transparent);color:var(--dsw-alias-state-business-primary,#0284c7)}
 .orch-badge-exec{background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#059669) 14%,transparent);color:var(--dsw-alias-state-success-primary,#059669)}
 .orch-badge-advisor{background:color-mix(in srgb,var(--dsw-alias-state-warn-label,#d97706) 16%,transparent);color:var(--dsw-alias-state-warn-label,#d97706)}
 .orch-badge-locked{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 14%,transparent);color:var(--dsw-alias-state-error-primary,#dc2626)}
 .orch-badge-muted{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-secondary,inherit)}
-.orch-plan-btn,.orch-mode-btn{box-sizing:border-box;appearance:none;border:0;display:inline-flex;align-items:center;gap:4px;height:21px;padding:0 8px;border-radius:999px;font:inherit;font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:filter 120ms ease}
+.orch-plan-btn,.orch-mode-btn{box-sizing:border-box;appearance:none;border:0;display:inline-flex;align-items:center;gap:3px;height:20px;padding:0 6px;border-radius:999px;font:inherit;font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:filter 120ms ease}
 .orch-plan-btn:hover:not(:disabled),.orch-mode-btn:hover:not(:disabled){filter:brightness(0.95)}
 .orch-plan-btn:disabled,.orch-mode-btn:disabled{cursor:default;opacity:.75}
 .orch-model{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-primary,inherit);white-space:nowrap;max-width:150px;overflow:hidden;text-overflow:ellipsis}
-.orch-dock-lock{box-sizing:border-box;appearance:none;display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 7px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.32));border-radius:999px;background:transparent;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;flex:none}
+.orch-dock-lock{box-sizing:border-box;appearance:none;display:inline-flex;align-items:center;justify-content:center;height:20px;padding:0 6px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.3));border-radius:999px;background:transparent;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;flex:none}
 .orch-dock-lock:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1))}
 .orch-dock-lock:disabled{opacity:.5;cursor:default}
 .orch-btn{box-sizing:border-box;appearance:none;display:inline-flex;align-items:center;justify-content:center;height:28px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.32));border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:12px;line-height:18px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background 120ms ease}
@@ -935,8 +935,8 @@ window.__ModuleLoader__.load({
       }
 
       const target = sess?.activeTarget;
-      const modelLabel = target?.provider && target?.model
-        ? `${target.model}${target.reasoningEffort ? ` · ${target.reasoningEffort}` : ''}`
+      const targetTooltip = target?.provider && target?.model
+        ? `${target.provider}/${target.model}${target.reasoningEffort ? `@${target.reasoningEffort}` : ''}`
         : (snap.rules?.executorTarget ? `-> ${snap.rules.executorTarget}` : '');
 
       const handlePlanToggle = async () => {
@@ -974,12 +974,14 @@ window.__ModuleLoader__.load({
               ? t('dockAdvisePlanStandbyTitle')
               : t('dockAdviseTitle');
 
-      return h('div', { className: 'orch-dock' }, [
+      const planTitle = targetTooltip ? `${t('dockPlanTitle')} (${targetTooltip})` : t('dockPlanTitle');
+
+      return h('div', { className: 'orch-dock', title: targetTooltip || undefined }, [
         h('button', {
           key: 'plan',
           type: 'button',
           className: planBtnClass,
-          title: t('dockPlanTitle'),
+          title: planTitle,
           disabled: togglingPlan || !sessionId || locked,
           onClick: () => void handlePlanToggle(),
         }, planBtnText),
@@ -991,13 +993,6 @@ window.__ModuleLoader__.load({
           disabled: sess === null || locked || togglingAdvise,
           onClick: () => void handleAdviseToggle(),
         }, adviseOn ? (adviseUnavailable ? t('dockAdviseUnavailable') : t('dockAdviseOn')) : t('dockAdviseOff')),
-        modelLabel
-          ? h('span', {
-              key: 'm',
-              className: 'orch-model',
-              title: target ? `${target.provider}/${target.model}${target.reasoningEffort ? `@${target.reasoningEffort}` : ''}` : '',
-            }, modelLabel)
-          : null,
         sessionId
           ? h('button', {
               key: 'lock',
@@ -1422,10 +1417,10 @@ window.__ModuleLoader__.load({
         });
       }
 
-      ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-        name: 'conversation.composer.dock',
+      ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+        name: 'conversation.input.left',
         id: 'orchestrator-dock',
-        order: 6,
+        order: 5,
         label: () => t('nav'),
         inject: (sessionId) => ({
           sessionId,

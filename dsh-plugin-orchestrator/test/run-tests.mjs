@@ -942,6 +942,7 @@ async function runTests() {
 
     assert.ok(registeredLocales.includes('orchestrator:zh'));
     assert.equal(registeredSlots.length, 2);
+    assert.equal(registeredSlots[0].meta.name, 'conversation.input.left');
 
     // Populate statusStore.snapshot via native toggleNativePlan (tests remote.commands.execute('/plan'))
     const injectedDockProps = registeredSlots[0].meta.inject('sess-dock');
@@ -950,11 +951,13 @@ async function runTests() {
       { sessionId: 'sess-dock', command: '/plan', args: [] },
     ]);
 
-    // Dock renders advise toggle button and clicking toggles session advise via POST /orchestrator/session-advise
+    // Dock renders compact controls (no inline model label; model surfaced via title) and toggles advise
     const dockTree = renderTree(registeredSlots[0].render({
       ...injectedDockProps,
       useProjection: (k) => (k === 'plan' ? { active: false, pending: false } : undefined),
     }));
+    assert.equal(findNodes(dockTree, (n) => String(n.props?.className || '').includes('orch-model')).length, 0, 'compact toolbar omits inline model label');
+    assert.equal(dockTree.props?.title, 'fast/flash@low', 'active model target surfaced via tooltip');
     const adviseBtn = findNodes(dockTree, (n) => n.type === 'button' && String(n.props?.className || '').includes('orch-mode-btn'))[0];
     assert.ok(adviseBtn, 'expected Dock advise button');
     assert.equal(adviseBtn.children[0], 'dockAdviseOn');

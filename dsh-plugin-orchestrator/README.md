@@ -8,7 +8,7 @@
    - 以 DSH **已提交**的 `/plan` 状态为准：回合进行中排队的切换（pending）由宿主在下一步落盘后才触发切模，取消排队不会留下错误状态。
 
 2. **可选的原生 Subagent 顾问协作（Amp `Oracle` 路线）**
-   - 提供全局配置开关 `adviseEnabled` 与 Dock 单会话一键开关（`● 顾问` / `○ 顾问`）；
+   - 提供全局配置开关 `adviseEnabled` 与输入框工具行（`conversation.input.left`）的单会话一键开关（`● 顾问` / `○ 顾问`）；
    - **不注册自定义 `advise` 工具，不把超长历史灌入无工具 LLM 调用**：所有顾问求助均走宿主原生 `subagent` / `subagent_fork`，让强模型在独立上下文窗口中按需自主读文件、查日志并返回精炼方案；
    - 仅在执行期（非 `/plan`）、`subagent` 工具**确实支持显式选模**、Strong 路由被当前会话白名单放行、且 Strong 与 Executor 不完全相同时注入克制的协作提示词；任一条件不满足则整段不注入——否则派发出去的子代理只会继承 Executor 模型，"强模型顾问"名不副实；
    - 连续出现 2 次非人为工具报错（排除审批拒绝、沙箱策略、用户关闭/未回答提问与用户取消）时，通过 `tools/post-execute` 注入单次轻量 `<system-reminder>`，提醒暂停盲试并派发强模型 `subagent` 排查。
@@ -31,7 +31,7 @@
 | [state.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/state.js) | 3 相位状态机（`idle` / `plan` / `execute`）、会话级顾问开关覆盖与 v1–v4 → v5 迁移 |
 | [persistence.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/persistence.js) | 原子写盘持久化（`$DSH_HOME/storages/dsh-plugin-orchestrator/state.json`） |
 | [routes.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/routes.js) | `/orchestrator/*` 状态查询、会话顾问开关、双向 `/plan` 切换与锁模 HTTP 接口 |
-| [client.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/client.js) | 无内部依赖的单行可点 Dock 胶囊（含顾问一键开关）与原生 `--dsw-*` 设置页 |
+| [client.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/client.js) | 无内部依赖的紧凑工具行胶囊（`conversation.input.left`：原生 `/plan` 切换、顾问开关、锁模，生效模型经 tooltip 展示）与原生 `--dsw-*` 设置页 |
 
 ---
 
