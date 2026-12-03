@@ -6,11 +6,11 @@ DeepSeek Harness（DSH）社区插件集合，包含多模型智能编排、密�
 
 | 插件 | 包名 | 版本 | 简介 | 文档 |
 |---|---|---|---|---|
-| `dsh-plugin-orchestrator` | `@zhuyeqi/dsh-plugin-orchestrator` | `0.3.1` | 多模型编排：原生 `/plan` 联动 Strong/Executor 切模 + 强模型子代理顾问升级 + 三级 Subagent 选模引导 | [README](./dsh-plugin-orchestrator/README.md) |
+| `dsh-plugin-orchestrator` | `@zhuyeqi/dsh-plugin-orchestrator` | `0.3.2` | 多模型编排：原生 `/plan` 联动 Strong/Executor 切模 + 强模型子代理顾问升级 + 三级 Subagent 选模引导 | [README](./dsh-plugin-orchestrator/README.md) |
 | `dsh-plugin-key-guard` | `@zhuyeqi/dsh-plugin-key-guard` | `0.5.1` | 密钥安全守卫：出站自动脱敏、入站本地还原，真实 Key 不出本机 | [README](./dsh-plugin-key-guard/README.md) |
 | `dsh-plugin-llm-mmsp` | `@zhuyeqi/dsh-plugin-llm-mmsp` | `0.1.0` | 原生 MMSP LLM 适配器：直连 MMSP 服务端，无需本地桥接代理 | [README](./dsh-plugin-llm-mmsp/README.md) |
 | `dsh-plugin-quote-cn` | `@zhuyeqi/dsh-plugin-quote-cn` | `0.2.0` | A 股行情：设置页自选/指数/分时/K 线 + 模型行情工具 | [README](./dsh-plugin-quote-cn/README.md) |
-| `dsh-plugin-water-reminder` | `@zhuyeqi/dsh-plugin-water-reminder` | `1.0.1` | 喝水提醒：输入框下方饮水进度条与定时浮层提醒 | [README](./dsh-plugin-water-reminder/README.md) |
+| `dsh-plugin-water-reminder` | `@zhuyeqi/dsh-plugin-water-reminder` | `1.0.4` | 喝水提醒：输入框下方 dock 行饮水胶囊与定时浮层提醒 | [README](./dsh-plugin-water-reminder/README.md) |
 
 ## 快速开始
 
@@ -57,7 +57,7 @@ dsh plugin --profile web remove @zhuyeqi/<插件目录名>
 - **确定性 `/plan` 联动**：进入 `/plan` 切 Strong 深度规划，批准或退出后确定性停在 Executor；以宿主已提交的 `plan/mode` 为准，回合中排队的切换不会留下错误状态。
 - **强模型顾问升级（Amp Oracle 路线）**：不注册自定义求助工具，全部走原生 `subagent`；仅在执行期、Strong 与 Executor 不同、且会话白名单放行该路由时注入克制提示词，连续 2 次非人为工具报错时追加一次 `<system-reminder>` 提醒。
 - **三级 Subagent 选模引导**：向主模型提供 Explorer / Executor / Strong 三档精确路由（含对齐后的思考档位），由模型按子任务自主选择；严格按会话级 `subagent/model-selection-policy` 白名单过滤，无策略时不注入任何跨模型引导。
-- **可观测与热更新**：Dock 胶囊实时展示阶段、生效模型与顾问开关，支持一键切换原生 `/plan` 与会话锁模；设置页全字段免重启热更新，并提示当前会话是否已记录白名单。
+- **可观测与热更新**：输入框工具行的紧凑胶囊实时展示阶段与顾问开关（生效模型经 tooltip 查看），支持一键切换原生 `/plan` 与会话锁模；设置页全字段免重启热更新，并提示当前会话是否已记录白名单。
 
 安装：
 

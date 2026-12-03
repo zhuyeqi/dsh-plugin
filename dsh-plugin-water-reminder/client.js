@@ -227,42 +227,29 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------
     const ICON_DROP = h(
       'svg',
-      { viewBox: '0 0 24 24', width: 14, height: 14, 'aria-hidden': true, focusable: false },
+      { viewBox: '0 0 24 24', width: 13, height: 13, 'aria-hidden': true, focusable: false },
       h('path', {
         d: 'M12 2.7C8.6 7.2 5.5 10.9 5.5 14.4a6.5 6.5 0 0 0 13 0c0-3.5-3.1-7.2-6.5-11.7z',
         fill: 'currentColor',
       }),
     );
 
-    // Pause / resume glyphs: the same 12px optical size as the dock's text, so
-    // the toggle reads as a control inside one reading line instead of as a
-    // second labelled button.
+    // Pause / resume glyphs sized to match the dock's 12px reading line.
     const ICON_PAUSE = h(
       'svg',
-      { viewBox: '0 0 12 12', width: 12, height: 12, 'aria-hidden': true, focusable: false },
+      { viewBox: '0 0 12 12', width: 11, height: 11, 'aria-hidden': true, focusable: false },
       h('rect', { x: 2.5, y: 2, width: 2.4, height: 8, rx: 1, fill: 'currentColor' }),
       h('rect', { x: 7.1, y: 2, width: 2.4, height: 8, rx: 1, fill: 'currentColor' }),
     );
     const ICON_RESUME = h(
       'svg',
-      { viewBox: '0 0 12 12', width: 12, height: 12, 'aria-hidden': true, focusable: false },
+      { viewBox: '0 0 12 12', width: 11, height: 11, 'aria-hidden': true, focusable: false },
       h('path', { d: 'M3.4 1.7 10 6l-6.6 4.3z', fill: 'currentColor' }),
     );
 
     // ------------------------------------------------------------------
-    // Composer chip: today's cups, next reminder, quick actions.
-    //
-    // This entry lives in the composer tool row's LEFT group
-    // (`conversation.input.left`), not in `conversation.composer.dock`: that
-    // dock line is one fixed row shared with the host statistics pills, the
-    // orchestrator dock and the context meter, and adding a fourth reading to
-    // it drove everything into ellipses. The tool row wraps its trailing
-    // group instead of squeezing, and 13px/28px controls match the chips it
-    // sits next to (`+ attach`, Plan mode).
-    //
-    // Reading order is `drop · cups · status`, then the two controls: `+1`
-    // and the pause toggle. The reading is not clickable — the button next to
-    // it is — so a stray click on the number never records a cup.
+    // Composer dock chip: today's cups, next reminder, quick actions.
+    // Lives in `conversation.composer.dock` alongside the host stats line.
     // ------------------------------------------------------------------
     function WaterChip() {
       const t = useT();
@@ -372,18 +359,18 @@ window.__ModuleLoader__.load({
     }
 
     const CSS = `
-.water-chip{display:inline-flex;align-items:center;flex:none;gap:2px;color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:20px;font-variant-numeric:tabular-nums;white-space:nowrap;}
-.water-chip-read{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 2px 0 8px;}
+.water-chip{display:inline-flex;align-items:center;flex:none;gap:2px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px;font-variant-numeric:tabular-nums;white-space:nowrap;}
+.water-chip-read{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 2px 0 4px;}
 .water-chip-icon{display:inline-flex;color:var(--dsw-alias-brand-primary);}
 .water-chip-off .water-chip-icon{color:var(--dsw-alias-label-tertiary);}
 .water-chip-cups{color:var(--dsw-alias-label-primary);font-weight:600;}
 .water-chip-status{color:var(--dsw-alias-label-tertiary);}
 .water-chip-status-due{color:var(--dsw-alias-state-warn-label);font-weight:600;}
-.water-chip-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;flex:none;height:28px;min-width:28px;padding:0 6px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-variant-numeric:inherit;cursor:pointer;white-space:nowrap;}
+.water-chip-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;flex:none;height:22px;min-width:22px;padding:0 5px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-variant-numeric:inherit;cursor:pointer;white-space:nowrap;}
 @media (hover: hover){.water-chip-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);}}
 .water-chip-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px;}
 .water-chip-add{color:var(--dsw-alias-label-primary);font-weight:600;}
-.water-chip-toggle{width:28px;padding:0;}
+.water-chip-toggle{width:22px;padding:0;}
 .water-overlay{position:fixed;right:20px;bottom:20px;z-index:60;}
 .water-overlay-card{width:300px;max-width:calc(100vw - 40px);padding:14px 16px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);box-shadow:0 8px 28px rgba(0,0,0,.18);}
 @media (prefers-reduced-motion: no-preference){.water-overlay-card{animation:water-overlay-in .25s ease;}}
@@ -437,13 +424,10 @@ window.__ModuleLoader__.load({
           return () => window.clearInterval(id);
         }, 'water-reminder.tick');
 
-        // The composer tool row's left group, beside `+ attach` and the Plan
-        // chip — NOT `conversation.composer.dock`, whose single fixed line it
-        // was crowding.
-        ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
-          name: 'conversation.input.left',
+        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+          name: 'conversation.composer.dock',
           id: 'water-reminder',
-          order: 5,
+          order: 6,
           label: 'water-reminder',
         }, WaterChip));
 
