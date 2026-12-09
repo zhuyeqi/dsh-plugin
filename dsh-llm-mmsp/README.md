@@ -104,6 +104,8 @@ pnpm bundle           # rm -rf lib && tsdown → lib/index.js(自包含,无裸�
 node test/run-tests.mjs
 ```
 
+> 源码使用了 `using` 显式资源管理语法,需要 **Node ≥ 24**(Node 22 会报 `SyntaxError: Unexpected identifier 'watchdog'`;harness 运行时自带的新版 Node 不受影响)。
+
 `node_modules/` 里的 `@deepseek-ai/*` 链接既可由 `pnpm install` 从 registry 解析,也可以手动指到 deepseek-harness 源码 checkout 的已构建包(`packages/llm/llm`、`packages/util/launch-environment` 等)做离线构建。`node_modules/` 已 gitignore,不参与安装。
 
 测试覆盖:请求翻译(system 合并、工具 id 重映射、thinking 回放开关)、流式翻译(text/thinking/tool_call、stop 纠偏、usage 映射)、keep-alive、空响应/流中断/流内错误/HTTP 错误分类、调用方中止、模型元数据、discovery(预置清单直答 + 端点探测)。

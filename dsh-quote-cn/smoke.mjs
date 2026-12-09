@@ -39,7 +39,7 @@ const service = {
 
 const nested = [];
 const ctx = {
-  timer: { setInterval: (fn, ms) => { nested.push(['interval', ms]); return () => {}; } },
+  timer: { interval: (fn, ms) => { nested.push(['interval', ms]); return () => {}; } },
   effect: (fn, label) => { nested.push(['effect', label]); return fn(); },
   inject: (deps, cb) => { nested.push(['inject', deps.join(',')]); if (deps.includes('tools')) cb(mockCtx); },
 };
@@ -67,7 +67,7 @@ check('presentCall card=generic', callView?.card === 'generic');
 console.log('\n[5] HTTP health 路由形状');
 let routes = [];
 const apiCtx = {
-  timer: { setInterval: () => () => {} },
+  timer: { interval: () => () => {} },
   effect: (fn) => fn(),
   inject: (deps, cb) => {
     if (!deps.includes('webServer')) return;

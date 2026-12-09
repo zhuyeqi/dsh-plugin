@@ -1,4 +1,4 @@
-import { createKeyGuard as fixed } from '/Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-key-guard/engine.js';
+import { createKeyGuard as fixed } from '/Users/kk/Projects/deepseek-harness-plugin/dsh-key-guard/engine.js';
 import { createKeyGuard as v040 } from './engine-040.mjs';
 
 const PARTS = ['sk-','sk-ant-','AKIA','AIza','ghp_','ghu_','github_pat_','xoxb-','xoxp-','glpat-','hf_','r8_',

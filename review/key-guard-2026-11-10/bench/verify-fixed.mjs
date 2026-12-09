@@ -1,4 +1,4 @@
-import { createKeyGuard as fixed } from '/Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-key-guard/engine.js';
+import { createKeyGuard as fixed } from '/Users/kk/Projects/deepseek-harness-plugin/dsh-key-guard/engine.js';
 import { createKeyGuard as v040 } from './engine-040.mjs';
 import { createKeyGuard as fused } from './engine-050.mjs';
 
