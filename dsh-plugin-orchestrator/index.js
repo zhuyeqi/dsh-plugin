@@ -49,6 +49,12 @@ export const Config = z.object({
 
   routeSubagents: z.boolean().default(true).volatile()
     .description('guide main model via prompt to pick Explorer/Executor/Strong subagent tier (引导模型自主选择 Subagent 档位)'),
+  periodicReviewSteps: z.number().default(0).volatile()
+    .description('optional execute-phase step interval for periodic read-only advisor review nudge; 0 disables (定期审查步数间隔，0 为关闭)'),
+  advisorMaxCallsPerSession: z.number().default(0).volatile()
+    .description('optional soft cap on advisor subagent dispatches per session; 0 disables (单会话顾问调用次数软上限，0 为不限)'),
+  advisorBudgetTokens: z.number().default(0).volatile()
+    .description('optional soft token budget for advisor subagents per session; 0 disables (单会话顾问 Token 软上限，0 为不限)'),
 });
 
 function liveRead(field, fallback) {
@@ -78,6 +84,9 @@ function readRawRules(config) {
     explorerModel: liveRead(config?.explorerModel, ''),
     explorerReasoningEffort: liveRead(config?.explorerReasoningEffort, 'off'),
     routeSubagents: liveRead(config?.routeSubagents, true),
+    periodicReviewSteps: liveRead(config?.periodicReviewSteps, 0),
+    advisorMaxCallsPerSession: liveRead(config?.advisorMaxCallsPerSession, 0),
+    advisorBudgetTokens: liveRead(config?.advisorBudgetTokens, 0),
   };
 }
 
@@ -130,10 +139,25 @@ export function apply(ctx, config) {
   }
 
   function getTokenPressure(agent) {
+    const session = agent?.session;
+    if (!session) return undefined;
+    try {
+      const projections = ctx.get('sessionProjections');
+      if (projections && typeof projections.snapshot === 'function') {
+        const cp = projections.snapshot(session, ['contextPressure'])?.values?.contextPressure;
+        const projected = cp?.projectedTokens ?? cp?.pressureTokens;
+        if (typeof projected === 'number' && Number.isFinite(projected)) {
+          return projected;
+        }
+      }
+    } catch {
+      // fall back to tokenMeter
+    }
     try {
       const meter = ctx.get('tokenMeter');
-      if (!meter || typeof meter.contextPressure !== 'function' || !agent?.session) return undefined;
-      return meter.contextPressure(agent.session)?.pressureTokens;
+      if (!meter || typeof meter.contextPressure !== 'function') return undefined;
+      const cp = meter.contextPressure(session);
+      return cp?.projectedTokens ?? cp?.pressureTokens;
     } catch {
       return undefined;
     }
@@ -197,7 +221,9 @@ export function apply(ctx, config) {
     getTools: () => ctx.get('tools'),
     getSubagents: () => ctx.get('subagents'),
     getSubagentAllowedRoutes: readSessionSubagentRoutes,
+    hasModelInfo: router.hasModelInfoSync,
     resolveConcreteEffort: router.resolveConcreteEffort,
+    getTokenPressure,
   });
 
   /**
@@ -246,12 +272,19 @@ export function apply(ctx, config) {
   });
 
   ctx.inject(['tools', 'systemPrompt'], (toolCtx) => {
+    // Prefer `systemPrompt.context()` (runtime-context snapshot appended to message history on
+    // change) over `systemPrompt.section()` (node 0) so mid-session advisor toggles and phase
+    // transitions never rewrite the leading system prompt and bust the Executor's Prompt Cache.
+    const promptDescriptor = {
+      name: 'orchestrator:advise-guidance',
+      order: 550,
+      required: true,
+      text: (asmCtx) => advise.renderSection(asmCtx?.agent, asmCtx),
+    };
     toolCtx.effect(
-      () => toolCtx.systemPrompt.section({
-        name: 'orchestrator:advise-guidance',
-        order: 550,
-        text: (asmCtx) => advise.renderSection(asmCtx?.agent, asmCtx),
-      }),
+      () => (typeof toolCtx.systemPrompt.context === 'function'
+        ? toolCtx.systemPrompt.context(promptDescriptor)
+        : toolCtx.systemPrompt.section(promptDescriptor)),
       'orchestrator: advise prompt',
     );
     toolCtx.on(
@@ -500,6 +533,15 @@ export function apply(ctx, config) {
         return;
       }
 
+      if (event.type === 'assistant/message') {
+        if (event.data?.usage && session) {
+          const role = session.activeTarget?.role
+            || (session.isSubagent ? 'executor' : (session.phase === 'plan' ? 'planner' : 'baseline'));
+          state.recordRoleUsage(sessionId, role, event.data.usage);
+        }
+        return;
+      }
+
       if (event.type === 'step/end') {
         if (!rules.enabled || !session || session.isSubagent || session.locked) return;
         deferTransition(sessionId, 'step-end', () => {
@@ -548,6 +590,11 @@ export function apply(ctx, config) {
           const liveAgent = getLiveAgent(sessionId);
           if (!liveAgent) return null;
           return advise.isAdvisorAvailable(liveAgent);
+        },
+        getAdvisorAvailability: (sessionId) => {
+          const liveAgent = getLiveAgent(sessionId);
+          if (!liveAgent) return null;
+          return advise.getAdvisorAvailability(liveAgent);
         },
         getSubagentModelSelectionEnabled: (sessionId) => {
           const liveAgent = getLiveAgent(sessionId);

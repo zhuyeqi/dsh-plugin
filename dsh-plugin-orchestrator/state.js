@@ -9,6 +9,8 @@ const MAX_TRACES = 15;
 const MAX_PERSISTED_SESSIONS = 100;
 const SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const VALID_PHASES = new Set(['idle', 'plan', 'execute']);
+const RECENT_TOOL_WINDOW = 6;
+const KNOWN_USAGE_ROLES = new Set(['planner', 'executor', 'advisor', 'explorer', 'baseline']);
 
 /**
  * Shipped DSH presets that intentionally omit plan-mode, subagent delegation, and external prompt
@@ -48,6 +50,9 @@ export function resolveEffectiveRules(rawRules = {}) {
     explorerModel: str(rawRules.explorerModel),
     explorerReasoningEffort: str(rawRules.explorerReasoningEffort, 'off'),
     routeSubagents: rawRules.routeSubagents !== false,
+    periodicReviewSteps: posInt(rawRules.periodicReviewSteps, 0, 0, 100),
+    advisorMaxCallsPerSession: posInt(rawRules.advisorMaxCallsPerSession, 0, 0, 100),
+    advisorBudgetTokens: posInt(rawRules.advisorBudgetTokens, 0, 0, 10_000_000),
   };
 }
 
@@ -78,6 +83,52 @@ function normalizePhase(rawPhase, nativePlanActive) {
   return 'idle';
 }
 
+function nonNegInt(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+function normalizeUsageBucket(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const steps = nonNegInt(raw.steps);
+  const inputTokens = nonNegInt(raw.inputTokens);
+  const outputTokens = nonNegInt(raw.outputTokens);
+  const cacheReadTokens = nonNegInt(raw.cacheReadTokens);
+  const cacheWriteTokens = nonNegInt(raw.cacheWriteTokens);
+  const reasoningTokens = nonNegInt(raw.reasoningTokens);
+  const totalTokens = nonNegInt(raw.totalTokens) || (inputTokens + outputTokens);
+  if (steps === 0 && totalTokens === 0 && inputTokens === 0 && outputTokens === 0) return null;
+  return {
+    steps,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    reasoningTokens,
+    totalTokens,
+  };
+}
+
+function hydrateRoleUsage(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [role, bucket] of Object.entries(raw)) {
+    if (!KNOWN_USAGE_ROLES.has(role)) continue;
+    const normalized = normalizeUsageBucket(bucket);
+    if (normalized) out[role] = normalized;
+  }
+  return out;
+}
+
+function cloneRoleUsage(roleUsage) {
+  const out = {};
+  if (!roleUsage || typeof roleUsage !== 'object') return out;
+  for (const [role, bucket] of Object.entries(roleUsage)) {
+    if (bucket && typeof bucket === 'object') out[role] = { ...bucket };
+  }
+  return out;
+}
+
 function createSessionRecord(sessionId, meta = {}) {
   return {
     sessionId,
@@ -89,7 +140,13 @@ function createSessionRecord(sessionId, meta = {}) {
     phase: meta.nativePlanActive === true ? 'plan' : 'idle',
     locked: false,
     consecutiveToolErrors: 0,
+    recentToolErrors: [],
     adviseNudgedThisStreak: false,
+    advisorUnavailableThisTurn: false,
+    executeToolSteps: 0,
+    executeHadMutation: false,
+    advisorCalls: 0,
+    roleUsage: {},
     baselineTarget: null,
     activeTarget: null,
     lastDecisionReason: '',
@@ -111,7 +168,15 @@ function hydrateSessionRecord(raw) {
   s.phase = normalizePhase(raw.phase, nativePlanActive);
   s.locked = raw.locked === true;
   s.consecutiveToolErrors = posInt(raw.consecutiveToolErrors, 0, 0, 100);
+  s.recentToolErrors = Array.isArray(raw.recentToolErrors)
+    ? raw.recentToolErrors.slice(-RECENT_TOOL_WINDOW).map(Boolean)
+    : [];
   s.adviseNudgedThisStreak = raw.adviseNudgedThisStreak === true;
+  s.advisorUnavailableThisTurn = false;
+  s.executeToolSteps = posInt(raw.executeToolSteps, 0, 0, 10_000);
+  s.executeHadMutation = raw.executeHadMutation === true;
+  s.advisorCalls = posInt(raw.advisorCalls, 0, 0, 10_000);
+  s.roleUsage = hydrateRoleUsage(raw.roleUsage);
   s.baselineTarget = raw.baselineTarget && typeof raw.baselineTarget === 'object' ? { ...raw.baselineTarget } : null;
   s.activeTarget = raw.activeTarget && typeof raw.activeTarget === 'object' ? { ...raw.activeTarget } : null;
   s.lastDecisionReason = typeof raw.lastDecisionReason === 'string' ? raw.lastDecisionReason : '';
@@ -227,7 +292,11 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     s.nativePlanActive = true;
     s.phase = 'plan';
     s.consecutiveToolErrors = 0;
+    s.recentToolErrors = [];
     s.adviseNudgedThisStreak = false;
+    s.advisorUnavailableThisTurn = false;
+    s.executeToolSteps = 0;
+    s.executeHadMutation = false;
     s.lastDecisionReason = reason;
     s.lastUpdatedAt = Date.now();
     notify();
@@ -239,7 +308,11 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     s.nativePlanActive = false;
     s.phase = switched ? 'execute' : 'idle';
     s.consecutiveToolErrors = 0;
+    s.recentToolErrors = [];
     s.adviseNudgedThisStreak = false;
+    s.advisorUnavailableThisTurn = false;
+    s.executeToolSteps = 0;
+    s.executeHadMutation = false;
     s.lastDecisionReason = reason;
     s.lastUpdatedAt = Date.now();
     notify();
@@ -272,7 +345,9 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
       s.nativePlanActive = nativePlanActive;
     }
     s.consecutiveToolErrors = 0;
+    s.recentToolErrors = [];
     s.adviseNudgedThisStreak = false;
+    s.advisorUnavailableThisTurn = false;
     // Keep `execute` across non-/plan follow-up turns (Claude Code opusplan semantics).
     s.phase = s.nativePlanActive ? 'plan' : s.phase;
     s.lastUpdatedAt = Date.now();
@@ -280,31 +355,162 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     return s;
   }
 
-  function recordToolOutcome(sessionId, isError = false) {
+  function recordToolOutcome(sessionId, isError = false, { mutated = false, resetWindow = false } = {}) {
     const s = getSession(sessionId);
     if (!s || s.isSubagent) {
-      return { consecutiveToolErrors: 0 };
+      return { consecutiveToolErrors: 0, recentErrorCount: 0, executeToolSteps: 0, executeHadMutation: false };
     }
-    if (isError) {
-      s.consecutiveToolErrors += 1;
-    } else {
+    if (resetWindow) {
       s.consecutiveToolErrors = 0;
+      s.recentToolErrors = [];
       s.adviseNudgedThisStreak = false;
+      s.advisorUnavailableThisTurn = false;
+      s.executeToolSteps = 0;
+      s.executeHadMutation = false;
+    } else {
+      if (!Array.isArray(s.recentToolErrors)) s.recentToolErrors = [];
+      s.recentToolErrors.push(Boolean(isError));
+      if (s.recentToolErrors.length > RECENT_TOOL_WINDOW) {
+        s.recentToolErrors = s.recentToolErrors.slice(-RECENT_TOOL_WINDOW);
+      }
+      if (isError) {
+        s.consecutiveToolErrors += 1;
+      } else {
+        s.consecutiveToolErrors = 0;
+        const len = s.recentToolErrors.length;
+        const recovered = len === 1 || (len >= 2 && !s.recentToolErrors[len - 1] && !s.recentToolErrors[len - 2]);
+        if (recovered) {
+          s.adviseNudgedThisStreak = false;
+        }
+      }
+      if (s.phase === 'execute' && !s.nativePlanActive) {
+        s.executeToolSteps = (s.executeToolSteps || 0) + 1;
+        if (mutated) s.executeHadMutation = true;
+      }
     }
+    const recentErrorCount = Array.isArray(s.recentToolErrors)
+      ? s.recentToolErrors.filter(Boolean).length
+      : 0;
     s.lastUpdatedAt = Date.now();
     notify();
     return {
       consecutiveToolErrors: s.consecutiveToolErrors,
+      recentErrorCount,
+      executeToolSteps: s.executeToolSteps || 0,
+      executeHadMutation: Boolean(s.executeHadMutation),
     };
+  }
+
+  function resetPeriodicReviewCounter(sessionId) {
+    const s = getSession(sessionId);
+    if (!s || s.isSubagent) return false;
+    s.executeToolSteps = 0;
+    s.executeHadMutation = false;
+    s.lastUpdatedAt = Date.now();
+    notify();
+    return true;
   }
 
   function markAdviseNudged(sessionId) {
     const s = getSession(sessionId);
     if (!s || s.isSubagent) return false;
     s.adviseNudgedThisStreak = true;
+    // Clear already-nudged failures so recovering and hitting one later error
+    // does not immediately re-trigger an oscillation nudge from stale errors.
+    s.recentToolErrors = [];
     s.lastUpdatedAt = Date.now();
     notify();
     return true;
+  }
+
+  function markAdvisorUnavailable(sessionId) {
+    const s = getSession(sessionId);
+    if (!s || s.isSubagent) return false;
+    s.advisorUnavailableThisTurn = true;
+    s.adviseNudgedThisStreak = true;
+    s.lastUpdatedAt = Date.now();
+    notify();
+    return true;
+  }
+
+  function recordAdvisorCall(sessionId) {
+    const s = getSession(sessionId);
+    if (!s || s.isSubagent) return 0;
+    s.advisorCalls = (s.advisorCalls || 0) + 1;
+    s.executeToolSteps = 0;
+    s.executeHadMutation = false;
+    s.lastUpdatedAt = Date.now();
+    notify();
+    return s.advisorCalls;
+  }
+
+  function recordRoleUsage(sessionId, role, rawUsage) {
+    if (!sessionId || !rawUsage || typeof rawUsage !== 'object') return null;
+    const s = getSession(sessionId);
+    if (!s) return null;
+    const targetSession = s.isSubagent && s.parentSession ? getSession(s.parentSession) : s;
+    if (!targetSession) return null;
+
+    const bucketRole = KNOWN_USAGE_ROLES.has(role) ? role : (s.isSubagent ? 'executor' : 'baseline');
+    const inputTokens = nonNegInt(rawUsage.inputTokens);
+    const outputTokens = nonNegInt(rawUsage.outputTokens);
+    const cacheReadTokens = nonNegInt(rawUsage.cacheReadTokens);
+    const cacheWriteTokens = nonNegInt(rawUsage.cacheWriteTokens);
+    const reasoningTokens = nonNegInt(rawUsage.reasoningTokens);
+    const totalTokens = nonNegInt(rawUsage.totalTokens)
+      || (inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens);
+    if (totalTokens === 0 && inputTokens === 0 && outputTokens === 0) return null;
+
+    if (!targetSession.roleUsage || typeof targetSession.roleUsage !== 'object') {
+      targetSession.roleUsage = {};
+    }
+    const prev = targetSession.roleUsage[bucketRole] || {
+      steps: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 0,
+    };
+    const nextBucket = {
+      steps: prev.steps + 1,
+      inputTokens: prev.inputTokens + inputTokens,
+      outputTokens: prev.outputTokens + outputTokens,
+      cacheReadTokens: prev.cacheReadTokens + cacheReadTokens,
+      cacheWriteTokens: prev.cacheWriteTokens + cacheWriteTokens,
+      reasoningTokens: prev.reasoningTokens + reasoningTokens,
+      totalTokens: prev.totalTokens + totalTokens,
+    };
+    targetSession.roleUsage[bucketRole] = nextBucket;
+
+    const matchTrace = traces.find((tr) => tr.sessionId === sessionId && tr.role === bucketRole);
+    if (matchTrace) {
+      const tu = matchTrace.usage || { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 };
+      matchTrace.usage = {
+        inputTokens: (tu.inputTokens || 0) + inputTokens,
+        outputTokens: (tu.outputTokens || 0) + outputTokens,
+        cacheReadTokens: (tu.cacheReadTokens || 0) + cacheReadTokens,
+        totalTokens: (tu.totalTokens || 0) + totalTokens,
+      };
+    }
+
+    targetSession.lastUpdatedAt = Date.now();
+    notify();
+    return nextBucket;
+  }
+
+  function isAdvisorBudgetExhausted(sessionId, rules) {
+    const s = sessionId ? sessions.get(sessionId) : undefined;
+    if (!s || s.isSubagent) return false;
+    const maxCalls = Number(rules?.advisorMaxCallsPerSession) || 0;
+    if (maxCalls > 0 && (s.advisorCalls || 0) >= maxCalls) return true;
+    const budgetTokens = Number(rules?.advisorBudgetTokens) || 0;
+    if (budgetTokens > 0) {
+      const advisorTokens = s.roleUsage?.advisor?.totalTokens || 0;
+      if (advisorTokens >= budgetTokens) return true;
+    }
+    return false;
   }
 
   function setSessionPreset(sessionId, agentPreset) {
@@ -372,7 +578,12 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
         phase: s.phase,
         locked: s.locked,
         consecutiveToolErrors: s.consecutiveToolErrors,
+        recentToolErrors: Array.isArray(s.recentToolErrors) ? s.recentToolErrors.slice(-RECENT_TOOL_WINDOW) : [],
         adviseNudgedThisStreak: s.adviseNudgedThisStreak,
+        executeToolSteps: s.executeToolSteps || 0,
+        executeHadMutation: Boolean(s.executeHadMutation),
+        advisorCalls: s.advisorCalls || 0,
+        roleUsage: cloneRoleUsage(s.roleUsage),
         baselineTarget: s.baselineTarget,
         activeTarget: s.activeTarget,
         lastDecisionReason: s.lastDecisionReason,
@@ -404,6 +615,9 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
       phase: s.phase,
       locked: s.locked,
       consecutiveToolErrors: s.consecutiveToolErrors,
+      executeToolSteps: s.executeToolSteps || 0,
+      advisorCalls: s.advisorCalls || 0,
+      roleUsage: cloneRoleUsage(s.roleUsage),
       baselineTarget: s.baselineTarget,
       activeTarget: s.activeTarget,
       lastDecisionReason: s.lastDecisionReason,
@@ -448,6 +662,9 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
           ? `${rules.explorerProvider}/${rules.explorerModel}`
           : '',
         routeSubagents: rules.routeSubagents,
+        periodicReviewSteps: rules.periodicReviewSteps,
+        advisorMaxCallsPerSession: rules.advisorMaxCallsPerSession,
+        advisorBudgetTokens: rules.advisorBudgetTokens,
       },
     };
   }
@@ -465,7 +682,12 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     syncNativePlan,
     onNewUserTurn,
     recordToolOutcome,
+    resetPeriodicReviewCounter,
     markAdviseNudged,
+    markAdvisorUnavailable,
+    recordAdvisorCall,
+    recordRoleUsage,
+    isAdvisorBudgetExhausted,
     setSessionPreset,
     setSessionLock,
     setBaselineTarget,

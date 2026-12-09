@@ -79,6 +79,7 @@ export function mountOrchestratorRoutes(webServer, {
   getLlm,
   getLiveAgent,
   getSubagentAvailable,
+  getAdvisorAvailability,
   getSubagentModelSelectionEnabled,
   flushNow,
   onBeforeStatus,
@@ -99,10 +100,25 @@ export function mountOrchestratorRoutes(webServer, {
 
   function buildStatusSnapshot(sessionId, models) {
     const snap = state.getStatusSnapshot(sessionId, getRules(), models);
-    if (snap.session && typeof getSubagentAvailable === 'function') {
-      const avail = getSubagentAvailable(snap.session.sessionId);
-      if (typeof avail === 'boolean') {
-        snap.session = { ...snap.session, subagentAvailable: avail };
+    if (snap.session) {
+      let advisorStatus = null;
+      if (typeof getAdvisorAvailability === 'function') {
+        const res = getAdvisorAvailability(snap.session.sessionId);
+        if (res && typeof res === 'object' && typeof res.available === 'boolean') {
+          advisorStatus = { available: res.available, reason: String(res.reason || '') };
+        }
+      }
+      if (advisorStatus) {
+        snap.session = {
+          ...snap.session,
+          subagentAvailable: advisorStatus.available,
+          advisorStatus,
+        };
+      } else if (typeof getSubagentAvailable === 'function') {
+        const avail = getSubagentAvailable(snap.session.sessionId);
+        if (typeof avail === 'boolean') {
+          snap.session = { ...snap.session, subagentAvailable: avail };
+        }
       }
     }
     if (typeof getSubagentModelSelectionEnabled === 'function') {

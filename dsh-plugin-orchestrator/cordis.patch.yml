@@ -21,3 +21,6 @@
         explorerModel: ''
         explorerReasoningEffort: off
         routeSubagents: true
+        periodicReviewSteps: 0
+        advisorMaxCallsPerSession: 0
+        advisorBudgetTokens: 0

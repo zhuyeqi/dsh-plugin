@@ -15,7 +15,7 @@ window.__ModuleLoader__.load({
     const NS = 'orchestrator';
     const POLL_MS = 2500;
     const EFFORT_OPTIONS = ['', 'off', 'auto-low', 'auto-balanced', 'auto-high', 'auto-max', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-    const PLANNER_EFFORT_OPTIONS = ['', 'auto-max', 'auto-high', 'auto-balanced', 'auto-low', 'off'];
+    const PLANNER_EFFORT_OPTIONS = ['', 'auto-max', 'auto-high', 'auto-balanced', 'auto-low', 'max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'off'];
 
     const DICTS = {
       zh: {
@@ -28,10 +28,19 @@ window.__ModuleLoader__.load({
         dockAdviseOn: '● 顾问',
         dockAdviseOff: '○ 顾问',
         dockAdviseUnavailable: '○ 顾问(无subagent)',
+        dockAdviseBudgetCap: '○ 顾问(已达上限)',
         dockAdviseTitle: '点击切换当前会话的强模型子代理顾问协作',
         dockAdvisePlanStandbyTitle: '计划模式已使用强模型，顾问待命中；进入执行期后生效（点击可切换）',
         dockAdviseLockedTitle: '会话已锁模，顾问暂不生效',
         dockAdviseUnavailableTitle: '顾问开关已开，但当前预设未启用支持显式选模的 subagent 工具、会话白名单未放行强模型，或强模型与执行模型相同，顾问提示词未注入（点击仍可切换开关）',
+        dockAdviseReasonExecutorUnset: '未配置执行模型，顾问协作未激活（请先在设置中选择 Executor 模型）',
+        dockAdviseReasonNoTool: '当前预设未启用 subagent / subagent_fork 工具，顾问协作未激活',
+        dockAdviseReasonNoExplicit: '当前 subagent 工具不支持显式选模，顾问协作未激活',
+        dockAdviseReasonAllowlist: '强模型未在当前会话子代理白名单中放行，请在 DSH「子代理模型选择」放行后新开会话',
+        dockAdviseReasonSameModel: '强模型与执行模型（含思考档位）完全相同，无需重复派发顾问',
+        dockAdviseReasonBudget: '当前会话已达到顾问调用次数或 Token 软上限，自动提醒已暂停',
+        dockAdviseReasonSessionUnavailable: '会话尚未就绪，顾问协作暂未激活',
+        dockAdviseReasonNoStrong: '未能解析到可用的强模型路由，顾问协作未激活',
         dockPlanActive: '● 计划',
         dockPlanIdle: '○ 计划',
         dockExecute: '● 执行',
@@ -52,6 +61,17 @@ window.__ModuleLoader__.load({
         routeSubagents: '引导模型自主选择 Subagent 档位（三级路由）',
         routeSubagentsDesc: '通过系统提示词向主模型提供 Explorer / Executor / Strong 三档路由表，由模型按子任务自主选模（需在 DSH 开启子代理选模白名单）。',
         routeSubagentsAllowlistHint: '提示：当前会话未记录子代理选模授权，主模型暂时无法在 subagent 工具中跨模型切换；在 DSH「子代理模型选择」放行后新开会话即可生效。',
+        byokCrossProviderHint: '跨供应商提醒：当前 Strong 与 Executor 指向不同 Provider，启用顾问/规划协作时代码上下文与报错会发送至另一家模型供应商，处理敏感仓库请注意数据合规边界。',
+        periodicReviewStepsLabel: '定期审查步数间隔（可选）',
+        periodicReviewStepsHint: '执行期每推进 N 步（且存在写操作/命令执行）发一次轻量核查提醒；0 为关闭。',
+        advisorMaxCallsLabel: '单会话顾问次数上限（可选）',
+        advisorMaxCallsHint: 'Strong 顾问子代理软上限，达到后暂停自动提醒；0 为不限。',
+        advisorBudgetTokensLabel: '单会话顾问 Token 上限（可选）',
+        advisorBudgetTokensHint: '按会话累计顾问 Token 软上限，达到后暂停自动提醒；0 为不限。',
+        usageTitle: '当前会话角色分账',
+        usageStepsSuffix: '步',
+        usageCachePrefix: '缓存命中',
+        usageAdvisorCalls: '顾问调用',
         cardModelsTitle: '三角色模型配置',
         flowPlanner: 'Strong · /plan 规划 & 顾问/审查子代理',
         flowExecutor: 'Executor · 默认执行 & 读写子代理',
@@ -130,10 +150,19 @@ window.__ModuleLoader__.load({
         dockAdviseOn: '● Advise',
         dockAdviseOff: '○ Advise',
         dockAdviseUnavailable: '○ Advise (no subagent)',
+        dockAdviseBudgetCap: '○ Advise (cap)',
         dockAdviseTitle: 'Click to toggle Strong subagent advisor escalation for this session',
         dockAdvisePlanStandbyTitle: 'Advisor is on standby during /plan (already using Strong model); activates in execution phase (click to toggle)',
         dockAdviseLockedTitle: 'Advisor is inactive while the session model is locked',
         dockAdviseUnavailableTitle: 'Advisor is enabled, but this session lacks explicit-model subagent support, does not allow the Strong route, or Strong matches Executor (guidance inactive; click to toggle)',
+        dockAdviseReasonExecutorUnset: 'Executor model is unset; configure an Executor model to activate advisor escalation',
+        dockAdviseReasonNoTool: 'Current preset has no subagent/subagent_fork tool enabled; advisor escalation is inactive',
+        dockAdviseReasonNoExplicit: 'Current subagent tool does not support explicit model selection; advisor escalation is inactive',
+        dockAdviseReasonAllowlist: 'Strong model is not in this session\'s subagent allowlist; allow it in DSH settings and start a new session',
+        dockAdviseReasonSameModel: 'Strong and Executor resolve to the exact same model and reasoning effort; advisor escalation skipped',
+        dockAdviseReasonBudget: 'Session advisor call or token soft cap reached; automatic advisor nudges paused',
+        dockAdviseReasonSessionUnavailable: 'Session is not ready yet; advisor escalation is inactive',
+        dockAdviseReasonNoStrong: 'No Strong model route could be resolved; advisor escalation is inactive',
         dockPlanActive: '● Plan',
         dockPlanIdle: '○ Plan',
         dockExecute: '● Exec',
@@ -154,6 +183,17 @@ window.__ModuleLoader__.load({
         routeSubagents: 'Guide model to select subagent tier (3-tier)',
         routeSubagentsDesc: 'Injects Explorer / Executor / Strong routing guidance into the system prompt so the model picks the right tier per subtask (requires DSH subagent model selection allowlist).',
         routeSubagentsAllowlistHint: 'Note: this session recorded no subagent model-selection policy, so cross-model subagent picks are blocked by the Host. Allow routes in DSH and start a new session.',
+        byokCrossProviderHint: 'Cross-provider notice: Strong and Executor use different providers. Code snippets and error traces will be sent to both providers during planning/advisor calls—review data compliance for sensitive repos.',
+        periodicReviewStepsLabel: 'Periodic review interval (steps)',
+        periodicReviewStepsHint: 'Nudge for an optional read-only advisor check every N execute steps with mutations; 0 disables.',
+        advisorMaxCallsLabel: 'Max advisor calls / session',
+        advisorMaxCallsHint: 'Soft cap on Strong advisor subagent dispatches per session; 0 disables.',
+        advisorBudgetTokensLabel: 'Advisor token budget / session',
+        advisorBudgetTokensHint: 'Soft token budget for advisor subagents per session; 0 disables.',
+        usageTitle: 'Session usage by role',
+        usageStepsSuffix: 'steps',
+        usageCachePrefix: 'cache',
+        usageAdvisorCalls: 'advisor calls',
         cardModelsTitle: 'Model Roles',
         flowPlanner: 'Strong · /plan & Advisor/Review Subagents',
         flowExecutor: 'Executor · Execution & Coding Subagents',
@@ -553,7 +593,43 @@ window.__ModuleLoader__.load({
       } catch { /* cosmetic */ }
     }
 
-    // ---- Field specs (13 lean fields) --------------------------------------
+    function formatTokensShort(n) {
+      const num = Number(n) || 0;
+      if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
+      if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
+      return String(Math.trunc(num));
+    }
+
+    function formatAdvisorReasonTitle(reason, t) {
+      switch (reason) {
+        case 'executor_unset': return t('dockAdviseReasonExecutorUnset');
+        case 'no_subagent_tool': return t('dockAdviseReasonNoTool');
+        case 'no_explicit_model': return t('dockAdviseReasonNoExplicit');
+        case 'not_in_allowlist': return t('dockAdviseReasonAllowlist');
+        case 'same_as_executor': return t('dockAdviseReasonSameModel');
+        case 'budget_exhausted': return t('dockAdviseReasonBudget');
+        case 'session_unavailable': return t('dockAdviseReasonSessionUnavailable');
+        case 'no_strong_target': return t('dockAdviseReasonNoStrong');
+        default: return t('dockAdviseUnavailableTitle');
+      }
+    }
+
+    function formatUsageSummaryInline(sess, t) {
+      const usage = sess?.roleUsage;
+      if (!usage || typeof usage !== 'object') return '';
+      const parts = [];
+      for (const role of ['planner', 'executor', 'advisor', 'explorer']) {
+        const b = usage[role];
+        if (!b || !b.totalTokens) continue;
+        parts.push(`${role} ${formatTokensShort(b.totalTokens)}`);
+      }
+      if (sess?.advisorCalls > 0) {
+        parts.push(`${t('usageAdvisorCalls')} ${sess.advisorCalls}`);
+      }
+      return parts.join(' · ');
+    }
+
+    // ---- Field specs (15 lean fields) --------------------------------------
 
     function boolSpec(field, fallback) {
       return {
@@ -571,6 +647,24 @@ window.__ModuleLoader__.load({
       };
     }
 
+    function intSpec(field, fallback = 0, min = 0, max = 10_000_000) {
+      return {
+        field,
+        format: (v) => {
+          const n = Number(v);
+          return Number.isFinite(n) ? String(Math.trunc(n)) : String(fallback);
+        },
+        parse: (text) => {
+          const clean = String(text ?? '').trim();
+          if (clean === '') return { kind: 'set', value: fallback };
+          if (!/^\d+$/.test(clean)) return undefined;
+          const n = Number(clean);
+          if (!Number.isFinite(n) || n < min || n > max) return undefined;
+          return { kind: 'set', value: Math.trunc(n) };
+        },
+      };
+    }
+
     const FIELD_SPECS = [
       boolSpec('enabled', true),
       boolSpec('adviseEnabled', true),
@@ -584,6 +678,9 @@ window.__ModuleLoader__.load({
       strSpec('explorerModel', ''),
       strSpec('explorerReasoningEffort', 'off'),
       boolSpec('routeSubagents', true),
+      intSpec('periodicReviewSteps', 0, 0, 100),
+      intSpec('advisorMaxCallsPerSession', 0, 0, 100),
+      intSpec('advisorBudgetTokens', 0, 0, 10_000_000),
     ];
 
     // ---- Self-contained ConfigForm model -----------------------------------
@@ -915,7 +1012,11 @@ window.__ModuleLoader__.load({
       const adviseOn = typeof sess?.adviseEnabled === 'boolean'
         ? sess.adviseEnabled
         : snap.rules?.adviseEnabled !== false;
-      const adviseUnavailable = adviseOn && sess !== null && sess.subagentAvailable === false;
+      const advisorReason = sess?.advisorStatus?.reason || '';
+      const adviseUnavailable = adviseOn && sess !== null && (
+        sess.advisorStatus ? !sess.advisorStatus.available : sess.subagentAvailable === false
+      );
+      const adviseBudgetCap = adviseUnavailable && advisorReason === 'budget_exhausted';
 
       const rawPhase = sess?.phase || 'idle';
       const isPlanActive = livePlanActive !== null ? livePlanActive : Boolean(sess?.nativePlanActive);
@@ -935,9 +1036,13 @@ window.__ModuleLoader__.load({
       }
 
       const target = sess?.activeTarget;
-      const targetTooltip = target?.provider && target?.model
+      const baseTargetTooltip = target?.provider && target?.model
         ? `${target.provider}/${target.model}${target.reasoningEffort ? `@${target.reasoningEffort}` : ''}`
         : (snap.rules?.executorTarget ? `-> ${snap.rules.executorTarget}` : '');
+      const usageInline = formatUsageSummaryInline(sess, t);
+      const targetTooltip = usageInline
+        ? (baseTargetTooltip ? `${baseTargetTooltip} | ${usageInline}` : usageInline)
+        : baseTargetTooltip;
 
       const handlePlanToggle = async () => {
         if (!sessionId || locked || togglingPlan) return;
@@ -967,14 +1072,21 @@ window.__ModuleLoader__.load({
       const adviseTitle = sess === null
         ? t('dockSessionUnknown')
         : adviseUnavailable
-          ? t('dockAdviseUnavailableTitle')
+          ? formatAdvisorReasonTitle(advisorReason, t)
           : locked
             ? t('dockAdviseLockedTitle')
             : adviseOn && isPlanActive
               ? t('dockAdvisePlanStandbyTitle')
               : t('dockAdviseTitle');
+      const adviseLabel = !adviseOn
+        ? t('dockAdviseOff')
+        : adviseBudgetCap
+          ? t('dockAdviseBudgetCap')
+          : adviseUnavailable
+            ? t('dockAdviseUnavailable')
+            : t('dockAdviseOn');
 
-      const planTitle = targetTooltip ? `${t('dockPlanTitle')} (${targetTooltip})` : t('dockPlanTitle');
+      const planTitle = baseTargetTooltip ? `${t('dockPlanTitle')} (${baseTargetTooltip})` : t('dockPlanTitle');
 
       return h('div', { className: 'orch-dock', title: targetTooltip || undefined }, [
         h('button', {
@@ -992,7 +1104,7 @@ window.__ModuleLoader__.load({
           title: adviseTitle,
           disabled: sess === null || locked || togglingAdvise,
           onClick: () => void handleAdviseToggle(),
-        }, adviseOn ? (adviseUnavailable ? t('dockAdviseUnavailable') : t('dockAdviseOn')) : t('dockAdviseOff')),
+        }, adviseLabel),
         sessionId
           ? h('button', {
               key: 'lock',
@@ -1305,6 +1417,15 @@ window.__ModuleLoader__.load({
                     ])
                   : null,
               ]),
+              (() => {
+                const effectivePlanProv = planProv || statusSnap?.session?.baselineTarget?.provider || '';
+                return effectivePlanProv && execProv && effectivePlanProv !== execProv
+                  ? h('div', {
+                      key: 'byok-notice',
+                      className: 'orch-banner',
+                    }, t('byokCrossProviderHint'))
+                  : null;
+              })(),
             ]),
 
             // Card 2: Core Switches
@@ -1322,6 +1443,12 @@ window.__ModuleLoader__.load({
                     style: { color: 'var(--dsw-warning, #b45309)', paddingTop: '2px' },
                   }, t('routeSubagentsAllowlistHint'))
                 : null,
+              h('div', { key: 'd2', className: 'orch-divider' }),
+              h('div', { key: 'gov-grid', className: 'orch-grid-2' }, [
+                textInput('periodicReviewSteps', 'periodicReviewStepsLabel', '0', 'periodicReviewStepsHint'),
+                textInput('advisorMaxCallsPerSession', 'advisorMaxCallsLabel', '0', 'advisorMaxCallsHint'),
+                textInput('advisorBudgetTokens', 'advisorBudgetTokensLabel', '0', 'advisorBudgetTokensHint'),
+              ]),
             ]),
           ],
         }),
@@ -1342,6 +1469,31 @@ window.__ModuleLoader__.load({
           ]),
           showTraces
             ? h('div', { key: 'panel', className: 'orch-disclosure-panel' }, [
+                (() => {
+                  const roleUsage = statusSnap?.session?.roleUsage;
+                  const entries = roleUsage && typeof roleUsage === 'object'
+                    ? Object.entries(roleUsage).filter(([, b]) => b && b.totalTokens > 0)
+                    : [];
+                  if (entries.length === 0) return null;
+                  return h('div', { key: 'usage-wrap', className: 'orch-flow' }, [
+                    h('span', { key: 'ut', className: 'orch-label' }, `${t('usageTitle')}:`),
+                    ...entries.map(([role, b]) => {
+                      const promptTokens = (b.inputTokens || 0) + (b.cacheReadTokens || 0) + (b.cacheWriteTokens || 0);
+                      const cachePct = promptTokens > 0 && b.cacheReadTokens > 0
+                        ? ` · ${t('usageCachePrefix')} ${Math.min(100, Math.round((b.cacheReadTokens / promptTokens) * 100))}%`
+                        : '';
+                      const badgeCls = role === 'executor'
+                        ? 'orch-badge orch-badge-exec'
+                        : role === 'advisor' || role === 'explorer'
+                          ? 'orch-badge orch-badge-advisor'
+                          : role === 'baseline'
+                            ? 'orch-badge orch-badge-muted'
+                            : 'orch-badge orch-badge-plan';
+                      return h('span', { key: `u-${role}`, className: badgeCls },
+                        `${role}: ${formatTokensShort(b.totalTokens)} tok (${b.steps}${t('usageStepsSuffix')}${cachePct})`);
+                    }),
+                  ]);
+                })(),
                 traces.length === 0
                   ? h('span', { key: 'nt', className: 'orch-row-desc' }, t('noTraces'))
                   : traces.map((tr, idx) => {
@@ -1358,6 +1510,9 @@ window.__ModuleLoader__.load({
                           h('span', { key: 'm', className: 'orch-model' }, tr.target),
                           h('span', { key: 'r', className: 'orch-trace-reason', title: tr.reason }, formatReason(tr.reason, t)),
                         ]),
+                        tr.usage?.totalTokens > 0
+                          ? h('span', { key: 'u', className: 'orch-small-badge' }, `${formatTokensShort(tr.usage.totalTokens)} tok`)
+                          : null,
                       ]);
                     }),
               ])

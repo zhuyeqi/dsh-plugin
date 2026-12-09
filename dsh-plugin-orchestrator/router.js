@@ -362,6 +362,11 @@ export function createRouter({
     return cached.info;
   }
 
+  function hasModelInfoSync(provider, model, now = Date.now()) {
+    if (!provider || !model) return false;
+    return getModelInfoSync(provider, model, now) !== null;
+  }
+
   /**
    * Resolve a configured reasoning effort (concrete or `auto-*`) to a DSH-accepted concrete id
    * using cached `ModelInfo`, omitting unresolved `auto-*` tokens so DSH falls back to model default.
@@ -738,10 +743,8 @@ export function createRouter({
     const target = toSelectionObject(baseline);
     if (!target) return null;
 
-    if (!rules.enabled || session.locked || !rules.routeSubagents) {
-      const reason = session.locked
-        ? 'bypass:session-locked'
-        : !rules.enabled ? 'bypass:disabled' : 'subagent:routing-disabled';
+    if (!rules.enabled || session.locked) {
+      const reason = session.locked ? 'bypass:session-locked' : 'bypass:disabled';
       recordDecision(session, { role: 'baseline', target, reason, action: 'bypass', now, skipTrace: !rules.enabled });
       session._tracedSelectionTrigger = 'bypass';
       return { role: 'baseline', target, reason, action: 'bypass' };
@@ -756,15 +759,56 @@ export function createRouter({
       ?? parent?.activeTarget
       ?? parent?.baselineTarget
       ?? null;
+    const routingDisabled = !rules.routeSubagents;
 
     if (inheritedRoute && !sameSelection(baseline, inheritedRoute)) {
       let role = 'explicit';
       let reason = 'subagent:preserve-explicit-model';
       let action = 'bypass';
 
+      const explorerMatchesModel = Boolean(
+        rules.explorerProvider && rules.explorerModel
+        && sameTarget(baseline, { provider: rules.explorerProvider, model: rules.explorerModel }),
+      );
+      const explorerConcreteEffort = explorerMatchesModel
+        ? resolveConcreteEffort(
+            rules.explorerProvider,
+            rules.explorerModel,
+            rules.explorerReasoningEffort || 'off',
+            now,
+          )
+        : undefined;
+      const isSameModelExplorer = Boolean(
+        explorerMatchesModel
+        && sameTarget(baseline, inheritedRoute)
+        && explorerConcreteEffort
+        && baseline.reasoningEffort === explorerConcreteEffort,
+      );
+
+      const strongConcreteEffort = parentStrong
+        ? resolveConcreteEffort(
+            parentStrong.provider,
+            parentStrong.model,
+            rules.plannerReasoningEffort || parentStrong.reasoningEffort || 'auto-high',
+            now,
+          )
+        : undefined;
+      const baselineRank = baseline.reasoningEffort ? (EFFORT_RANK.get(baseline.reasoningEffort) ?? -1) : -1;
+      const inheritedRank = inheritedRoute.reasoningEffort ? (EFFORT_RANK.get(inheritedRoute.reasoningEffort) ?? -1) : -1;
+      const isStrongEffortEscalation = Boolean(
+        parentStrong
+        && !isSameModelExplorer
+        && sameTarget(baseline, parentStrong)
+        && sameTarget(baseline, inheritedRoute)
+        && baseline.reasoningEffort
+        && (
+          (strongConcreteEffort && baseline.reasoningEffort === strongConcreteEffort)
+          || (baselineRank >= 0 && inheritedRank >= 0 && baselineRank > inheritedRank)
+        ),
+      );
+
       if (!sameTarget(baseline, inheritedRoute)) {
-        if (rules.explorerProvider && rules.explorerModel
-          && sameTarget(baseline, { provider: rules.explorerProvider, model: rules.explorerModel })) {
+        if (explorerMatchesModel) {
           role = 'explorer';
           reason = 'subagent:explorer';
           action = 'subagent-route';
@@ -778,15 +822,31 @@ export function createRouter({
           reason = 'subagent:executor';
           action = 'subagent-route';
         }
+      } else if (isSameModelExplorer) {
+        role = 'explorer';
+        reason = 'subagent:explorer';
+        action = 'subagent-route';
+      } else if (isStrongEffortEscalation) {
+        role = 'advisor';
+        reason = 'subagent:advisor';
+        action = 'subagent-route';
+      }
+
+      if (routingDisabled) {
+        reason = 'subagent:routing-disabled';
+        action = 'bypass';
       }
 
       recordDecision(session, { role, target, reason, action, now });
+      if (role === 'advisor' && session.parentSession && typeof state.recordAdvisorCall === 'function') {
+        state.recordAdvisorCall(session.parentSession);
+      }
       session._tracedSelectionTrigger = action;
       return { role, target, reason, action };
     }
 
-    const inheritedRole = parent?.activeTarget?.role || 'executor';
-    const reason = 'subagent:inherit-parent';
+    const inheritedRole = routingDisabled ? 'baseline' : (parent?.activeTarget?.role || 'executor');
+    const reason = routingDisabled ? 'subagent:routing-disabled' : 'subagent:inherit-parent';
     recordDecision(session, { role: inheritedRole, target, reason, action: 'bypass', now });
     session._tracedSelectionTrigger = 'bypass';
     return { role: inheritedRole, target, reason, action: 'bypass' };
@@ -875,6 +935,7 @@ export function createRouter({
     invalidateCapabilityCache,
     warmModelInfo,
     warmConfiguredModels,
+    hasModelInfoSync,
     resolveConcreteEffort,
     resolveStrongTarget: (session, rules, fallbackSelection) => resolveStrongTarget(session, rules, fallbackSelection),
     reconcileMainAgent,

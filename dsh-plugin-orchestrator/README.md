@@ -7,11 +7,13 @@
    - 离开 `/plan`（Approve 批准执行及后续多轮追问微调）确定性保持在 **Executor 模型**，不自动重新进 `/plan` 也不无故跳回强模型破坏 KV Cache；
    - 以 DSH **已提交**的 `/plan` 状态为准：回合进行中排队的切换（pending）由宿主在下一步落盘后才触发切模，取消排队不会留下错误状态。
 
-2. **可选的原生 Subagent 顾问协作（Amp `Oracle` 路线）**
+2. **可选的原生 Subagent 顾问协作（Amp `Oracle` + 缓存无损路线）**
    - 提供全局配置开关 `adviseEnabled` 与输入框工具行（`conversation.input.left`）的单会话一键开关（`● 顾问` / `○ 顾问`）；
-   - **不注册自定义 `advise` 工具，不把超长历史灌入无工具 LLM 调用**：所有顾问求助均走宿主原生 `subagent` / `subagent_fork`，让强模型在独立上下文窗口中按需自主读文件、查日志并返回精炼方案；
-   - 仅在执行期（非 `/plan`）、`subagent` 工具**确实支持显式选模**、Strong 路由被当前会话白名单放行、且 Strong 与 Executor 不完全相同时注入克制的协作提示词；任一条件不满足则整段不注入——否则派发出去的子代理只会继承 Executor 模型，"强模型顾问"名不副实；
-   - 连续出现 2 次非人为工具报错（排除审批拒绝、沙箱策略、用户关闭/未回答提问与用户取消）时，通过 `tools/post-execute` 注入单次轻量 `<system-reminder>`，提醒暂停盲试并派发强模型 `subagent` 排查。
+   - **缓存无损动态注入**：优先通过宿主 `systemPrompt.context({ required: true })`（runtime-context snapshot，仅在变化时追加到历史尾部）注入顾问与子代理选模指引，既在 `includeRuntimeContext: false` 部署下保持生效，又避免重写 node 0 击穿主模型 Prompt Cache；
+   - **按上下文长度分流 `subagent_fork` vs `subagent`**：短/中会话（`< 40K` 估算 tokens，优先读取 `sessionProjections` 的 `projectedTokens` 以实时反映会话压缩）且两者均可用时，优先引导 `subagent_fork` 直接透视一线报错现场；超长会话改用干净的 `subagent` + 精炼简报，规避全量转发的输入 Token 膨胀（注意：跨模型 fork 无法复用 Executor 的 Prompt Cache，最多约 40K 上下文会在 Strong 模型侧按未缓存计费）；
+   - **结构化只读顾问契约**：覆盖卡壳、换方案前、非琐碎多文件改动交卷前终审，明确约束顾问子代理**只读不改盘、≤300 词三段式输出、防间接提示词注入、实测事实优先不盲从**；
+   - **振荡检测 + 可选步数检查点 + 故障静默降级**：除连续 2 次非人为工具报错外，额外捕获最近 6 次工具调用 ≥3 次失败的“改-测振荡”循环；支持可选 `periodicReviewSteps`（默认 `0` 关闭）在执行期发生变更且满 N 步时注入轻量审查提醒；当顾问 `subagent` 自身失败时注入降级提醒并停止本回合重复重试；
+   - **角色分账与软预算护栏**：监听 `assistant/message` 的 `usage` 按角色（`planner` / `executor` / `advisor` / `explorer`）汇总步数、Token 与缓存命中；支持可选 `advisorMaxCallsPerSession` 与 `advisorBudgetTokens` 软上限（口径为全量 `totalTokens`，包含缓存读取与输出 token），超额后暂停自动提醒并在 Dock 精准提示原因。
 
 3. **原生 Subagent 三级选模引导（模型自主选择）**
    - 不依赖写死的 `agent_preset` 关键词匹配：开启 `routeSubagents` 时，通过系统提示词向主模型提供已配置的 **Explorer / Executor / Strong** 三档精确路由（含自动对齐后的思考档位），由主模型按子任务性质在调用 `subagent` 时自主传入 `provider` / `model` / `reasoning_effort`；未传参数时默认继承父代理当前模型。
@@ -25,7 +27,7 @@
 
 | 文件 | 职责 |
 |---|---|
-| [index.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/index.js) | 插件入口、12 项平铺配置 schema、DSH 0.2.x 生命周期与 `planMode` 双向联动 |
+| [index.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/index.js) | 插件入口、15 项平铺配置 schema、DSH 0.2.x 生命周期、`systemPrompt.context()` 注入、`assistant/message` 分账与 `planMode` 双向联动 |
 | [router.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/router.js) | 确定性 `/plan` 调度、Strong/Executor/Explorer 解析、容量守卫与三级 Subagent 路由 |
 | [advise.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/advise.js) | 原生 Subagent 顾问协作提示词与连续报错提醒（Amp Oracle 路线） |
 | [state.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-plugin-orchestrator/state.js) | 3 相位状态机（`idle` / `plan` / `execute`）、会话级顾问开关覆盖与 v1–v4 → v5 迁移 |

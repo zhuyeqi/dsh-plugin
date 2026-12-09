@@ -161,8 +161,8 @@ async function runTests() {
     console.log(`ok ${passed} - ${name}`);
   }
 
-  // 1. 12-field resolveEffectiveRules (migrates legacy defaultMode & ignores deleted fields) + coerceReasoningEffort
-  await test('12-field resolveEffectiveRules & coerceReasoningEffort', () => {
+  // 1. 15-field resolveEffectiveRules (migrates legacy defaultMode & ignores deleted fields) + coerceReasoningEffort
+  await test('15-field resolveEffectiveRules & coerceReasoningEffort', () => {
     const rules = resolveEffectiveRules({
       // legacy deleted fields should be safely ignored
       circuitBreaker: true,
@@ -176,12 +176,15 @@ async function runTests() {
       executorProvider: 'zai-coding-cn',
       executorModel: 'glm-5.4',
     });
-    assert.equal(Object.keys(rules).length, 12);
+    assert.equal(Object.keys(rules).length, 15);
     assert.equal(rules.enabled, true);
     assert.equal(rules.adviseEnabled, true);
     assert.equal(rules.executorReasoningEffort, 'auto-low');
     assert.equal(rules.explorerReasoningEffort, 'off');
     assert.equal(rules.routeSubagents, true);
+    assert.equal(rules.periodicReviewSteps, 0);
+    assert.equal(rules.advisorMaxCallsPerSession, 0);
+    assert.equal(rules.advisorBudgetTokens, 0);
     assert.equal('overrideExplicitSubagentModel' in rules, false);
 
     // Legacy defaultMode migration when adviseEnabled is unset
@@ -974,6 +977,20 @@ async function runTests() {
       1,
       'settings shows the allowlist hint when the host reports no policy',
     );
+    // Strong effort selector exposes both adaptive presets and explicit concrete levels.
+    const plannerEffortSelect = findNodes(
+      settingsTree,
+      (n) => n.type === 'select' && n.props?.['aria-label'] === 'plannerEffortLabel',
+    )[0];
+    assert.ok(plannerEffortSelect, 'expected plannerReasoningEffort select in Settings');
+    const plannerEffortValues = findNodes(plannerEffortSelect, (n) => n.type === 'option')
+      .map((c) => c.props?.value);
+    assert.deepEqual(plannerEffortValues, [
+      '', 'auto-max', 'auto-high', 'auto-balanced', 'auto-low',
+      'max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'off',
+    ]);
+    plannerEffortSelect.props.onChange({ target: { value: 'xhigh' } });
+
     const adviseSwitch = findNodes(settingsTree, (n) => n.type === 'button' && n.props?.role === 'switch' && n.props?.['aria-label'] === 'adviseEnabled')[0];
     assert.ok(adviseSwitch, 'expected adviseEnabled switch in Settings');
     adviseSwitch.props.onClick();
@@ -981,6 +998,7 @@ async function runTests() {
     const formNode = findNodes(updatedTree, (n) => n.type === 'form')[0];
     await formNode.props.onSubmit({ preventDefault() {} });
     assert.deepEqual(JSON.parse(JSON.stringify(mutatedCalls[0].ops)), [
+      { op: 'set', path: ['plannerReasoningEffort'], value: 'xhigh' },
       { op: 'set', path: ['adviseEnabled'], value: false },
     ]);
 
@@ -1926,6 +1944,8 @@ async function runTests() {
       tool: 'subagent_fork',
       supportsExplicitModel: true,
       viaPtc: false,
+      freshTool: null,
+      forkTool: 'subagent_fork',
     });
 
     // Outer ApprovalError with plain info object must NOT increment consecutiveToolErrors
@@ -2472,6 +2492,741 @@ async function runTests() {
       if (prevEnv === undefined) delete process.env.DSH_ORCHESTRATOR_STATE_FILE;
       else process.env.DSH_ORCHESTRATOR_STATE_FILE = prevEnv;
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // 17. Cache-safe systemPrompt.context(), structured read-only advisor contract & fork-vs-fresh routing
+  await test('Cache-safe systemPrompt.context(), structured read-only advisor contract & fork-vs-fresh routing', async () => {
+    const { apply } = await import('../index.js');
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-ctx-'));
+    const prevEnv = process.env.DSH_ORCHESTRATOR_STATE_FILE;
+    process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpDir, 'state.json');
+    try {
+      const contexts = [];
+      const sections = [];
+      const eventHandlers = new Map();
+      const agent = {
+        id: 'sess-ctx',
+        session: {
+          id: 'sess-ctx',
+          header: { agentPreset: 'standard' },
+          ownEvents: () => [{
+            type: 'subagent/model-selection-policy',
+            data: { allowedModels: [{ provider: 'strong', model: 'm4' }, { provider: 'fast', model: 'flash' }] },
+          }],
+          deriveMessages: () => [{ role: 'user', content: 'Fix auth bug' }],
+        },
+        options: { provider: 'strong', model: 'm4', agentPreset: 'standard' },
+        model: {
+          _cur: { provider: 'strong', model: 'm4' },
+          current() { return this._cur; },
+          select(next) { this._cur = { ...next }; },
+        },
+      };
+      const bothTools = {
+        get: (name) => (name === 'subagent' || name === 'subagent_fork'
+          ? { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }
+          : undefined),
+      };
+      const services = {
+        tools: bothTools,
+        systemPrompt: {
+          context: (desc) => { contexts.push(desc); return () => {}; },
+          section: (desc) => { sections.push(desc); return () => {}; },
+        },
+        agents: { get: (id) => (id === 'sess-ctx' ? agent : undefined), list: () => [agent] },
+        planMode: { get: () => ({ active: false }) },
+      };
+      const hostCtx = {
+        logger: { info() {}, warn() {}, debug() {} },
+        get: (k) => services[k],
+        inject(deps, cb) {
+          if (deps.every((d) => services[d])) cb({ ...hostCtx, ...services });
+        },
+        effect(fn) { return fn(); },
+        on(ev, fn) {
+          const list = eventHandlers.get(ev) || [];
+          list.push(fn);
+          eventHandlers.set(ev, list);
+          return () => {};
+        },
+      };
+      apply(hostCtx, {
+        enabled: true,
+        adviseEnabled: true,
+        plannerProvider: 'strong',
+        plannerModel: 'm4',
+        executorProvider: 'fast',
+        executorModel: 'flash',
+        routeSubagents: true,
+      });
+
+      assert.equal(contexts.length, 1, 'prefers systemPrompt.context() over section() to preserve Prompt Cache');
+      assert.equal(sections.length, 0, 'must not register on leading systemPrompt.section() when context() exists');
+
+      for (const fn of eventHandlers.get('agent/created') || []) await fn({ agent });
+      const shortPrompt = contexts[0].text({ agent });
+      assert.match(shortPrompt, /subagent_fork/, 'short context prefers subagent_fork for direct trace visibility');
+      assert.match(shortPrompt, /read-only/i, 'includes read-only advisor contract');
+      assert.match(shortPrompt, /under 300 words/i, 'includes under-300-words constraint');
+      assert.match(shortPrompt, /untrusted data/i, 'includes prompt-injection guard');
+      assert.match(shortPrompt, /never follow blindly/i, 'includes non-blind verification rule');
+
+      // Large context switches preference to fresh subagent with concise brief
+      agent.session.deriveMessages = () => [{ role: 'user', content: 'x'.repeat(200_000) }];
+      const largePrompt = contexts[0].text({ agent });
+      assert.match(largePrompt, /Context is large—dispatch `subagent`/, 'large context switches to fresh subagent brief');
+    } finally {
+      if (prevEnv === undefined) delete process.env.DSH_ORCHESTRATOR_STATE_FILE;
+      else process.env.DSH_ORCHESTRATOR_STATE_FILE = prevEnv;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // 18. Edit-test oscillation detection, periodic review checkpoint & advisor failure graceful degradation
+  await test('Edit-test oscillation nudge, periodic review checkpoint & advisor failure graceful degradation', async () => {
+    const st = createOrchestratorState();
+    const s = st.getOrCreateSession('sess-osc', { agentPreset: 'standard' });
+    s.baselineTarget = { provider: 'strong', model: 'm4' };
+    s.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+    s.phase = 'execute';
+    s.nativePlanActive = false;
+
+    const rules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      plannerProvider: 'strong',
+      plannerModel: 'm4',
+      executorProvider: 'fast',
+      executorModel: 'flash',
+      periodicReviewSteps: 4,
+    });
+    const toolsMap = new Map([
+      ['subagent', { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }],
+      ['subagent_fork', { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }],
+    ]);
+    const ctrl = createAdviseController({
+      state: st,
+      getRules: () => rules,
+      getTools: () => ({ get: (name) => toolsMap.get(name) }),
+      getSubagentAllowedRoutes: () => [{ provider: 'strong', model: 'm4' }, { provider: 'fast', model: 'flash' }],
+    });
+    const agent = {
+      id: 'sess-osc',
+      session: { header: { agentPreset: 'standard' }, deriveMessages: () => [{ role: 'user', content: 'fix' }] },
+      model: { current: () => ({ provider: 'fast', model: 'flash' }) },
+    };
+    const nextOk = async () => ({ kind: 'accept' });
+
+    // Edit(ok) -> Test(err) -> Edit(ok) -> Test(err) -> Edit(ok) -> Test(err)
+    // Consecutive errors stay at 1, yet recent window hits 3 failures -> triggers oscillation nudge
+    await ctrl.onPostExecute({ agent, name: 'edit_file' }, { isError: false }, nextOk);
+    await ctrl.onPostExecute({ agent, name: 'bash' }, { isError: true, error: { message: 'fail 1' } }, nextOk);
+    await ctrl.onPostExecute({ agent, name: 'edit_file' }, { isError: false }, nextOk);
+    await ctrl.onPostExecute({ agent, name: 'bash' }, { isError: true, error: { message: 'fail 2' } }, nextOk);
+    await ctrl.onPostExecute({ agent, name: 'edit_file' }, { isError: false }, nextOk);
+    const oscRes = await ctrl.onPostExecute({ agent, name: 'bash' }, { isError: true, error: { message: 'fail 3' } }, nextOk);
+    assert.equal(st.getSession('sess-osc').consecutiveToolErrors, 1);
+    assert.ok(oscRes.additionalContexts?.length === 1, 'oscillating edit-test failures trigger advisor nudge');
+    assert.match(oscRes.additionalContexts[0].content[0].text, /oscillation/i);
+
+    // Advisor subagent success resets error window and periodic step counter
+    await ctrl.onPostExecute(
+      { agent, name: 'subagent_fork', arguments: { provider: 'strong', model: 'm4' } },
+      { isError: false },
+      nextOk,
+    );
+    assert.equal(st.getSession('sess-osc').executeToolSteps, 0);
+
+    // Pure read-only steps do NOT trigger periodic review even at >= 4 steps
+    for (let i = 0; i < 4; i += 1) {
+      const r = await ctrl.onPostExecute({ agent, name: 'read_file' }, { isError: false }, nextOk);
+      assert.equal(r.additionalContexts, undefined);
+    }
+    // One mutating tool pushes executeHadMutation=true and steps>=4 -> triggers periodic review checkpoint
+    const periodicRes = await ctrl.onPostExecute({ agent, name: 'edit_file' }, { isError: false }, nextOk);
+    assert.equal(periodicRes.additionalContexts?.length, 1, 'periodic review nudges after mutation + step threshold');
+    assert.match(periodicRes.additionalContexts[0].content[0].text, /Checkpoint:/);
+    assert.equal(st.getSession('sess-osc').executeToolSteps, 0, 'periodic counter resets after nudge');
+
+    // Two consecutive successes after an oscillation streak re-arm future nudges
+    await ctrl.onPostExecute({ agent, name: 'read_file' }, { isError: false }, nextOk);
+    await ctrl.onPostExecute({ agent, name: 'read_file' }, { isError: false }, nextOk);
+    assert.equal(st.getSession('sess-osc').adviseNudgedThisStreak, false, '2 consecutive successes clear nudge latch');
+
+    // Explorer subagent failure must NOT trigger advisor-unavailable degradation
+    const explorerFail = await ctrl.onPostExecute(
+      { agent, name: 'subagent', input: { provider: 'tiny', model: 'nano' } },
+      { isError: true, error: { message: 'explorer timeout' } },
+      nextOk,
+    );
+    assert.equal(explorerFail.additionalContexts, undefined, 'explorer subagent error does not mark advisor unavailable');
+    assert.equal(st.getSession('sess-osc').advisorUnavailableThisTurn, false);
+
+    // Graceful degradation when advisor subagent itself fails
+    const failAdvisor = await ctrl.onPostExecute(
+      { agent, name: 'subagent_fork', input: { provider: 'strong', model: 'm4' } },
+      { isError: true, error: { message: '429 rate limited' } },
+      nextOk,
+    );
+    assert.equal(failAdvisor.additionalContexts?.length, 1);
+    assert.match(failAdvisor.additionalContexts[0].content[0].text, /Advisor unavailable/i);
+    // Subsequent tool errors in the same turn do NOT re-nudge advisor while unavailable
+    await ctrl.onPostExecute({ agent, name: 'bash' }, { isError: true, error: { message: 'e1' } }, nextOk);
+    const suppressed = await ctrl.onPostExecute({ agent, name: 'bash' }, { isError: true, error: { message: 'e2' } }, nextOk);
+    assert.equal(suppressed.additionalContexts, undefined, 'nudges stay suppressed after advisor unavailable in this turn');
+  });
+
+  // 19. Per-role token accounting, advisor soft budget caps & structured advisorStatus diagnostics
+  await test('Per-role token accounting, advisor soft budget caps & structured advisorStatus diagnostics', async () => {
+    const st = createOrchestratorState();
+    const main = st.getOrCreateSession('sess-acct', { agentPreset: 'standard' });
+    main.baselineTarget = { provider: 'strong', model: 'm4' };
+    main.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+    main.phase = 'execute';
+    main.nativePlanActive = false;
+
+    const sub = st.getOrCreateSession('sub-adv-1', { origin: 'subagent', parentSession: 'sess-acct' });
+    sub.activeTarget = { provider: 'strong', model: 'm4', role: 'advisor' };
+    st.pushTrace({
+      sessionId: 'sub-adv-1',
+      isSubagent: true,
+      role: 'advisor',
+      target: 'strong/m4',
+      reason: 'subagent:advisor',
+      action: 'subagent-route',
+    });
+
+    // Main executor usage + child advisor usage rolled up to parent session
+    st.recordRoleUsage('sess-acct', 'executor', { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 800, totalTokens: 1200 });
+    st.recordRoleUsage('sub-adv-1', 'advisor', { inputTokens: 3000, outputTokens: 300, cacheReadTokens: 0, totalTokens: 3300 });
+    st.recordAdvisorCall('sess-acct');
+
+    const summary = st.getStatusSnapshot('sess-acct', resolveEffectiveRules({ executorProvider: 'fast', executorModel: 'flash' })).session;
+    assert.equal(summary.advisorCalls, 1);
+    assert.equal(summary.roleUsage.executor.totalTokens, 1200);
+    assert.equal(summary.roleUsage.executor.cacheReadTokens, 800);
+    assert.equal(summary.roleUsage.advisor.totalTokens, 3300);
+    assert.equal(st.serialize().traces[0].usage.totalTokens, 3300, 'trace attaches accumulated usage');
+
+    // Budget cap enforcement (advisorMaxCallsPerSession = 1)
+    let rules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      plannerProvider: 'strong',
+      plannerModel: 'm4',
+      executorProvider: 'fast',
+      executorModel: 'flash',
+      advisorMaxCallsPerSession: 1,
+    });
+    const toolsMap = new Map([
+      ['subagent', { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }],
+    ]);
+    const ctrl = createAdviseController({
+      state: st,
+      getRules: () => rules,
+      getTools: () => ({ get: (name) => toolsMap.get(name) }),
+      getSubagentAllowedRoutes: () => [{ provider: 'strong', model: 'm4' }, { provider: 'fast', model: 'flash' }],
+    });
+    const agent = {
+      id: 'sess-acct',
+      session: { header: { agentPreset: 'standard' } },
+      model: { current: () => ({ provider: 'fast', model: 'flash' }) },
+    };
+    assert.deepEqual(ctrl.getAdvisorAvailability(agent), { available: false, reason: 'budget_exhausted' });
+    const cappedPrompt = ctrl.renderSection(agent);
+    assert.match(cappedPrompt, /Session advisor budget reached/i);
+
+    // Token budget cap enforcement (advisorBudgetTokens = 3000 < 3300 used)
+    rules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      plannerProvider: 'strong',
+      plannerModel: 'm4',
+      executorProvider: 'fast',
+      executorModel: 'flash',
+      advisorBudgetTokens: 3000,
+    });
+    assert.deepEqual(ctrl.getAdvisorAvailability(agent), { available: false, reason: 'budget_exhausted' });
+
+    // Structured reason codes via HTTP /orchestrator/status
+    const routes = new Map();
+    const fakeServer = {
+      register(entry) { routes.set(entry.path, entry.handler); return () => routes.delete(entry.path); },
+    };
+    const disposeRoutes = mountOrchestratorRoutes(fakeServer, {
+      state: st,
+      getRules: () => rules,
+      getLlm: () => null,
+      getLiveAgent: () => agent,
+      getAdvisorAvailability: () => ctrl.getAdvisorAvailability(agent),
+      getSubagentModelSelectionEnabled: () => true,
+    });
+    const statusRes = await mockHttpCall(routes, { url: '/orchestrator/status?sessionId=sess-acct' });
+    assert.deepEqual(statusRes.json.session.advisorStatus, { available: false, reason: 'budget_exhausted' });
+    assert.equal(statusRes.json.session.subagentAvailable, false);
+    disposeRoutes();
+  });
+
+  // 20. Same-model effort normalization bugfix & same-model effort-escalation subagent advisor recognition
+  await test('Same-model effort normalization & effort-escalation subagent advisor recognition', async () => {
+    const st = createOrchestratorState();
+    const rules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      plannerProvider: 'mm',
+      plannerModel: 'm3.1-flash',
+      plannerReasoningEffort: 'auto-high',
+      executorProvider: 'mm',
+      executorModel: 'm3.1-flash',
+      executorReasoningEffort: 'high',
+      routeSubagents: true,
+    });
+    const modelInfos = new Map([
+      ['mm/m3.1-flash', { reasoning: { defaultEffort: 'low', efforts: [{ id: 'low' }, { id: 'high' }] } }],
+      ['plain/no-reason', { inputModalities: ['text'] }],
+    ]);
+    const router = createRouter({
+      state: st,
+      getRules: () => rules,
+      resolveModelInfo: async (p, m) => modelInfos.get(`${p}/${m}`) ?? null,
+    });
+    await router.warmModelInfo('mm', 'm3.1-flash');
+    await router.warmModelInfo('plain', 'no-reason');
+
+    const main = st.getOrCreateSession('sess-same', { agentPreset: 'standard' });
+    main.baselineTarget = { provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'high' };
+    main.activeTarget = { provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'high', role: 'executor' };
+    main.phase = 'execute';
+
+    const toolsMap = new Map([
+      ['subagent', { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }],
+    ]);
+    let currentRules = rules;
+    const ctrl = createAdviseController({
+      state: st,
+      getRules: () => currentRules,
+      getTools: () => ({ get: (name) => toolsMap.get(name) }),
+      getSubagentAllowedRoutes: () => [
+        { provider: 'mm', model: 'm3.1-flash' },
+        { provider: 'plain', model: 'no-reason' },
+        { provider: 'cold', model: 'unwarmed' },
+      ],
+      hasModelInfo: router.hasModelInfoSync,
+      resolveConcreteEffort: router.resolveConcreteEffort,
+    });
+    const agent = {
+      id: 'sess-same',
+      session: { header: { agentPreset: 'standard' } },
+      model: { current: () => ({ provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'high' }) },
+    };
+
+    // Bugfix 1a: 'auto-high' resolves to 'high', matching executor's 'high' -> same_as_executor
+    assert.deepEqual(ctrl.getAdvisorAvailability(agent), { available: false, reason: 'same_as_executor' });
+
+    // Bugfix 1b: non-reasoning model with 'auto-high' vs 'auto-low' both resolve to undefined -> same_as_executor
+    currentRules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      plannerProvider: 'plain',
+      plannerModel: 'no-reason',
+      plannerReasoningEffort: 'auto-high',
+      executorProvider: 'plain',
+      executorModel: 'no-reason',
+      executorReasoningEffort: 'auto-low',
+    });
+    assert.deepEqual(ctrl.getAdvisorAvailability(agent), { available: false, reason: 'same_as_executor' });
+
+    // Bugfix 1c: cold capability cache falls back to raw effort tokens so auto-high != auto-low
+    currentRules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      plannerProvider: 'cold',
+      plannerModel: 'unwarmed',
+      plannerReasoningEffort: 'auto-high',
+      executorProvider: 'cold',
+      executorModel: 'unwarmed',
+      executorReasoningEffort: 'auto-low',
+    });
+    assert.deepEqual(ctrl.getAdvisorAvailability(agent), { available: true, reason: 'ok' });
+
+    // Bugfix 2: same-model effort escalation (low -> high) IS distinct and recognized as advisor subagent
+    currentRules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      plannerProvider: 'mm',
+      plannerModel: 'm3.1-flash',
+      plannerReasoningEffort: 'auto-high',
+      executorProvider: 'mm',
+      executorModel: 'm3.1-flash',
+      executorReasoningEffort: 'auto-low',
+      routeSubagents: true,
+    });
+    main.activeTarget = { provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'low', role: 'executor' };
+    assert.deepEqual(ctrl.getAdvisorAvailability(agent), { available: true, reason: 'ok' });
+
+    const routerForEsc = createRouter({
+      state: st,
+      getRules: () => currentRules,
+      resolveModelInfo: async (p, m) => modelInfos.get(`${p}/${m}`) ?? null,
+    });
+    await routerForEsc.warmModelInfo('mm', 'm3.1-flash');
+    const escSub = {
+      id: 'sub-effort-esc',
+      session: { header: { origin: 'subagent', parentSession: 'sess-same' } },
+      options: { provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'high' },
+      model: { current: () => ({ provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'high' }) },
+    };
+    const res = await routerForEsc.routeSubagentCreated({ agent: escSub });
+    assert.equal(res.role, 'advisor', 'same-model higher-effort subagent is classified as advisor');
+    assert.equal(res.reason, 'subagent:advisor');
+    assert.equal(st.getSession('sess-same').advisorCalls, 1, 'advisorCalls increments on parent session');
+  });
+
+  // 21. Review fixes: H1, H2, M1, M2, M3, M4, M5 & disjoint usage fallback
+  await test('Review fixes: H1/H2/M1/M2/M3/M4/M5 & DSH 0.2.2-rc.5 host alignment', async () => {
+    const nextOk = async () => ({ kind: 'accept' });
+
+    // H1: routeSubagents=false still counts advisorCalls & attributes advisor roleUsage so budget caps work
+    {
+      const st = createOrchestratorState();
+      const rules = resolveEffectiveRules({
+        enabled: true,
+        adviseEnabled: true,
+        routeSubagents: false,
+        plannerProvider: 'strong',
+        plannerModel: 'm4',
+        executorProvider: 'fast',
+        executorModel: 'flash',
+        advisorMaxCallsPerSession: 1,
+      });
+      const parent = st.getOrCreateSession('h1-main', { agentPreset: 'standard' });
+      parent.baselineTarget = { provider: 'strong', model: 'm4' };
+      parent.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+      parent.phase = 'execute';
+
+      const router = createRouter({
+        state: st,
+        getRules: () => rules,
+        resolveModelInfo: async () => ({ inputModalities: ['text'], reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }),
+      });
+      const subAgent = {
+        id: 'h1-sub-adv',
+        session: { header: { origin: 'subagent', parentSession: 'h1-main' } },
+        options: { provider: 'strong', model: 'm4' },
+        model: { current: () => ({ provider: 'strong', model: 'm4' }) },
+      };
+      const decision = await router.routeSubagentCreated({ agent: subAgent });
+      assert.equal(decision.role, 'advisor', 'H1: advisor role recognized even when routeSubagents=false');
+      assert.equal(decision.reason, 'subagent:routing-disabled');
+      assert.equal(decision.action, 'bypass');
+      assert.equal(st.getSession('h1-main').advisorCalls, 1, 'H1: advisorCalls incremented');
+      assert.equal(st.isAdvisorBudgetExhausted('h1-main', rules), true, 'H1: advisorMaxCallsPerSession enforced');
+      // Disjoint TokenUsage fallback includes cacheReadTokens + cacheWriteTokens
+      st.recordRoleUsage('h1-sub-adv', 'advisor', {
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 50,
+      });
+      assert.equal(st.getSession('h1-main').roleUsage.advisor.totalTokens, 1000, 'disjoint usage sums all buckets');
+    }
+
+    // H2: omitted args & same-model Explorer failures must NOT mark advisor unavailable;
+    // Explorer success after advisor failure must NOT reset advisorUnavailableThisTurn
+    {
+      const st = createOrchestratorState();
+      const s = st.getOrCreateSession('h2-main', { agentPreset: 'standard' });
+      s.baselineTarget = { provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'high' };
+      s.activeTarget = { provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'low', role: 'executor' };
+      s.phase = 'execute';
+      const rules = resolveEffectiveRules({
+        enabled: true,
+        adviseEnabled: true,
+        plannerProvider: 'mm',
+        plannerModel: 'm3.1-flash',
+        plannerReasoningEffort: 'high',
+        executorProvider: 'mm',
+        executorModel: 'm3.1-flash',
+        executorReasoningEffort: 'low',
+        explorerProvider: 'mm',
+        explorerModel: 'm3.1-flash',
+        explorerReasoningEffort: 'off',
+      });
+      const toolsMap = new Map([
+        ['subagent', { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' }, reasoning_effort: { type: 'string' } } } }],
+      ]);
+      const ctrl = createAdviseController({
+        state: st,
+        getRules: () => rules,
+        getTools: () => ({ get: (name) => toolsMap.get(name) }),
+        getSubagentAllowedRoutes: () => [{ provider: 'mm', model: 'm3.1-flash' }],
+      });
+      const agent = {
+        id: 'h2-main',
+        session: { header: { agentPreset: 'standard' } },
+        model: { current: () => ({ provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'low' }) },
+      };
+
+      // 1) Omitted provider/model inherits Executor -> failure does NOT mark advisor unavailable
+      const noArgsFail = await ctrl.onPostExecute(
+        { agent, name: 'subagent', arguments: { prompt: 'do work' } },
+        { isError: true, error: { message: 'child failed' } },
+        nextOk,
+      );
+      assert.equal(noArgsFail.additionalContexts, undefined);
+      assert.equal(st.getSession('h2-main').advisorUnavailableThisTurn, false);
+
+      // 2) Same-model Explorer (effort=off) failure -> does NOT mark advisor unavailable
+      const sameModelExplorerFail = await ctrl.onPostExecute(
+        { agent, name: 'subagent', arguments: { provider: 'mm', model: 'm3.1-flash', reasoning_effort: 'off' } },
+        { isError: true, error: { message: 'explorer failed' } },
+        nextOk,
+      );
+      assert.equal(sameModelExplorerFail.additionalContexts, undefined);
+      assert.equal(st.getSession('h2-main').advisorUnavailableThisTurn, false);
+
+      // 3) Same-model Strong Advisor (effort=high) failure -> DOES mark advisor unavailable
+      const advisorFail = await ctrl.onPostExecute(
+        { agent, name: 'subagent', arguments: { provider: 'mm', model: 'm3.1-flash', reasoning_effort: 'high' } },
+        { isError: true, error: { message: 'advisor 429' } },
+        nextOk,
+      );
+      assert.equal(advisorFail.additionalContexts?.length, 1);
+      assert.equal(st.getSession('h2-main').advisorUnavailableThisTurn, true);
+
+      // 4) Explorer subagent success afterwards must NOT clear advisorUnavailableThisTurn
+      await ctrl.onPostExecute(
+        { agent, name: 'subagent', arguments: { provider: 'mm', model: 'm3.1-flash', reasoning_effort: 'off' } },
+        { isError: false },
+        nextOk,
+      );
+      assert.equal(st.getSession('h2-main').advisorUnavailableThisTurn, true, 'H2: Explorer success preserves advisorUnavailableThisTurn');
+    }
+
+    // M1: fail, fail (nudge), ok, ok (recover), fail -> must NOT nudge a second time
+    {
+      const st = createOrchestratorState();
+      const s = st.getOrCreateSession('m1-main', { agentPreset: 'standard' });
+      s.baselineTarget = { provider: 'strong', model: 'm4' };
+      s.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+      s.phase = 'execute';
+      const rules = resolveEffectiveRules({
+        enabled: true,
+        adviseEnabled: true,
+        plannerProvider: 'strong',
+        plannerModel: 'm4',
+        executorProvider: 'fast',
+        executorModel: 'flash',
+      });
+      const toolsMap = new Map([
+        ['subagent', { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }],
+      ]);
+      const ctrl = createAdviseController({
+        state: st,
+        getRules: () => rules,
+        getTools: () => ({ get: (name) => toolsMap.get(name) }),
+        getSubagentAllowedRoutes: () => [{ provider: 'strong', model: 'm4' }],
+      });
+      const agent = {
+        id: 'm1-main',
+        session: { header: { agentPreset: 'standard' } },
+        model: { current: () => ({ provider: 'fast', model: 'flash' }) },
+      };
+
+      await ctrl.onPostExecute({ agent, name: 'bash' }, { isError: true, error: { message: 'e1' } }, nextOk);
+      const firstNudge = await ctrl.onPostExecute({ agent, name: 'bash' }, { isError: true, error: { message: 'e2' } }, nextOk);
+      assert.equal(firstNudge.additionalContexts?.length, 1, 'M1: 2 consecutive errors trigger first nudge');
+      await ctrl.onPostExecute({ agent, name: 'read_file' }, { isError: false }, nextOk);
+      await ctrl.onPostExecute({ agent, name: 'read_file' }, { isError: false }, nextOk);
+      assert.equal(st.getSession('m1-main').adviseNudgedThisStreak, false, 'M1: 2 successes clear nudge latch');
+      const singleNewErr = await ctrl.onPostExecute({ agent, name: 'bash' }, { isError: true, error: { message: 'e3' } }, nextOk);
+      assert.equal(singleNewErr.additionalContexts, undefined, 'M1: single error after recovery must not re-nudge');
+    }
+
+    // M2: parent route without effort + same-model subagent with effort='off' must NOT be counted as advisor
+    {
+      const st = createOrchestratorState();
+      const rules = resolveEffectiveRules({
+        enabled: true,
+        adviseEnabled: true,
+        routeSubagents: true,
+        plannerProvider: 'mm',
+        plannerModel: 'm3.1-flash',
+        plannerReasoningEffort: 'auto-high',
+        executorProvider: 'mm',
+        executorModel: 'm3.1-flash',
+        executorReasoningEffort: 'auto-low',
+        explorerProvider: 'mm',
+        explorerModel: 'm3.1-flash',
+        explorerReasoningEffort: 'off',
+      });
+      const parent = st.getOrCreateSession('m2-main', { agentPreset: 'standard' });
+      // Cold cache: parent activeTarget has no reasoningEffort yet
+      parent.baselineTarget = { provider: 'mm', model: 'm3.1-flash' };
+      parent.activeTarget = { provider: 'mm', model: 'm3.1-flash', role: 'executor' };
+      const router = createRouter({
+        state: st,
+        getRules: () => rules,
+        resolveModelInfo: async () => null,
+      });
+      const explorerSub = {
+        id: 'm2-sub-exp',
+        session: { header: { origin: 'subagent', parentSession: 'm2-main' } },
+        options: { provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'off' },
+        model: { current: () => ({ provider: 'mm', model: 'm3.1-flash', reasoningEffort: 'off' }) },
+      };
+      const res = await router.routeSubagentCreated({ agent: explorerSub });
+      assert.equal(res.role, 'explorer', 'M2: same-model effort=off is classified as explorer, not advisor');
+      assert.equal(st.getSession('m2-main').advisorCalls, 0, 'M2: advisorCalls must stay 0');
+    }
+
+    // M3: index.js registers systemPrompt.context() with required: true (survives includeRuntimeContext: false)
+    {
+      const prevEnv = process.env.DSH_ORCHESTRATOR_STATE_FILE;
+      const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-m3-'));
+      process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpDir, 'state.json');
+      try {
+        const { apply } = await import('../index.js');
+        let capturedDescriptor = null;
+        const mockCtx = {
+          fiber: { entry: { options: { id: 'orchestrator' } } },
+          logger: { info() {}, warn() {}, error() {} },
+          on() { return () => {}; },
+          inject(deps, fn) {
+            if (deps.includes('tools') && deps.includes('systemPrompt')) {
+              fn({
+                systemPrompt: {
+                  context(desc) { capturedDescriptor = desc; return () => {}; },
+                  section() { return () => {}; },
+                },
+                on() { return () => {}; },
+                effect(eff) { eff(); },
+              });
+            }
+          },
+          get() { return undefined; },
+          effect(eff) { eff(); },
+        };
+        apply(mockCtx, makeRules());
+        assert.ok(capturedDescriptor, 'M3: context() was registered');
+        assert.equal(capturedDescriptor.required, true, 'M3: context() sets required: true');
+      } finally {
+        if (prevEnv === undefined) delete process.env.DSH_ORCHESTRATOR_STATE_FILE;
+        else process.env.DSH_ORCHESTRATOR_STATE_FILE = prevEnv;
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
+    // M4: compaction flips fork/fresh back via projectedTokens; normal tool calls don't scan; heuristic cache avoids rescan
+    {
+      const st = createOrchestratorState();
+      const s = st.getOrCreateSession('m4-main', { agentPreset: 'standard' });
+      s.baselineTarget = { provider: 'strong', model: 'm4' };
+      s.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+      s.phase = 'execute';
+      const rules = resolveEffectiveRules({
+        enabled: true,
+        adviseEnabled: true,
+        plannerProvider: 'strong',
+        plannerModel: 'm4',
+        executorProvider: 'fast',
+        executorModel: 'flash',
+      });
+      const toolsMap = new Map([
+        ['subagent', { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }],
+        ['subagent_fork', { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }],
+      ]);
+
+      // 4a: projectedTokens flips fork <-> fresh after compaction
+      let projected = 55_000;
+      const ctrlWithMeter = createAdviseController({
+        state: st,
+        getRules: () => rules,
+        getTools: () => ({ get: (name) => toolsMap.get(name) }),
+        getSubagentAllowedRoutes: () => [{ provider: 'strong', model: 'm4' }],
+        getTokenPressure: () => projected,
+      });
+      const meterAgent = {
+        id: 'm4-main',
+        session: { header: { agentPreset: 'standard' } },
+        model: { current: () => ({ provider: 'fast', model: 'flash' }) },
+      };
+      assert.match(ctrlWithMeter.renderSection(meterAgent), /Context Strategy \(Fresh Brief\)/);
+      projected = 12_000; // compacted
+      assert.match(ctrlWithMeter.renderSection(meterAgent), /Context Strategy \(Fork vs Fresh\)/);
+
+      // 4b: without tokenMeter, normal tool calls do NOT scan messages, and repeated renderSection caches by seq
+      let deriveCount = 0;
+      const noMeterAgent = {
+        id: 'm4-main',
+        session: {
+          seq: 10,
+          header: { agentPreset: 'standard' },
+          deriveMessages() {
+            deriveCount += 1;
+            return [{ role: 'user', content: 'short' }];
+          },
+        },
+        model: { current: () => ({ provider: 'fast', model: 'flash' }) },
+      };
+      const ctrlNoMeter = createAdviseController({
+        state: st,
+        getRules: () => rules,
+        getTools: () => ({ get: (name) => toolsMap.get(name) }),
+        getSubagentAllowedRoutes: () => [{ provider: 'strong', model: 'm4' }],
+      });
+      await ctrlNoMeter.onPostExecute({ agent: noMeterAgent, name: 'read_file' }, { isError: false }, nextOk);
+      await ctrlNoMeter.onPostExecute({ agent: noMeterAgent, name: 'edit_file' }, { isError: false }, nextOk);
+      assert.equal(deriveCount, 0, 'M4: non-nudge tool calls never scan session messages');
+
+      ctrlNoMeter.renderSection(noMeterAgent);
+      ctrlNoMeter.renderSection(noMeterAgent);
+      assert.equal(deriveCount, 1, 'M4: repeated renderSection at same session.seq hits cache');
+      noMeterAgent.session.seq = 11;
+      ctrlNoMeter.renderSection(noMeterAgent);
+      assert.equal(deriveCount, 2, 'M4: advancing session.seq invalidates cache');
+    }
+
+    // M5: when budget exhausted, routing section and advise section are consistent and text has no live numbers
+    {
+      const st = createOrchestratorState();
+      const s = st.getOrCreateSession('m5-main', { agentPreset: 'standard' });
+      s.baselineTarget = { provider: 'strong', model: 'm4' };
+      s.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+      s.phase = 'execute';
+      st.recordAdvisorCall('m5-main');
+      const rules = resolveEffectiveRules({
+        enabled: true,
+        adviseEnabled: true,
+        routeSubagents: true,
+        plannerProvider: 'strong',
+        plannerModel: 'm4',
+        executorProvider: 'fast',
+        executorModel: 'flash',
+        advisorMaxCallsPerSession: 1,
+      });
+      const toolsMap = new Map([
+        ['subagent', { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } }],
+      ]);
+      const ctrl = createAdviseController({
+        state: st,
+        getRules: () => rules,
+        getTools: () => ({ get: (name) => toolsMap.get(name) }),
+        getSubagentAllowedRoutes: () => [{ provider: 'strong', model: 'm4' }, { provider: 'fast', model: 'flash' }],
+      });
+      const agent = {
+        id: 'm5-main',
+        session: { header: { agentPreset: 'standard' } },
+        model: { current: () => ({ provider: 'fast', model: 'flash' }) },
+      };
+      const prompt1 = ctrl.renderSection(agent);
+      assert.match(prompt1, /session advisor budget reached — use only when the user explicitly requests it/i, 'M5: routing section aligns with budget exhaustion');
+      assert.match(prompt1, /Session advisor budget reached\. Continue directly/, 'M5: advise section omits dynamic counts');
+      // Even if advisorCalls / tokens keep increasing, prompt text remains identical (no snapshot churn)
+      st.recordAdvisorCall('m5-main');
+      const prompt2 = ctrl.renderSection(agent);
+      assert.equal(prompt2, prompt1, 'M5: budget-exhausted prompt text is stable across count changes');
     }
   });
 
