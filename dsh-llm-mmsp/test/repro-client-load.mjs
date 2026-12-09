@@ -9,7 +9,9 @@ import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
-const requireReal = createRequire('/Users/kk/Projects/deepseek-harness/packages/client/ui-primitives/package.json')
+// 从本插件自己的 devDependencies 解析 react/react-dom（见 package.json），
+// 不再依赖 harness checkout 的绝对路径。
+const requireReal = createRequire(import.meta.url)
 const code = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 
 let registration

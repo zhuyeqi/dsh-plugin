@@ -1,7 +1,7 @@
 (function() {
 	try {
 		var s = document.createElement("style");
-		s.textContent = ".dshmmsp1-exits {\n  position: absolute;\n  inset: 0;\n  contain: strict;\n  overflow: clip;\n  pointer-events: none;\n}\n\n/* The on/off appearance keys off aria-checked rather than a parallel class, so\n * the visual state cannot disagree with the state assistive technology reads.\n *\n * The capsule track and circular thumb opt out of the global superellipse. */\n.dshmmsp2-switch {\n  box-sizing: border-box;\n  position: relative;\n  flex: 0 0 auto;\n  width: 36px;\n  height: 20px;\n  padding: 2px;\n  border: 0;\n  border-radius: 999px;\n  corner-shape: round;\n  background: var(--dsw-alias-border-l3);\n  cursor: pointer;\n}\n\n.dshmmsp2-switch[aria-checked='true'] {\n  background: var(--dsw-alias-brand-primary);\n}\n\n.dshmmsp2-switch:disabled {\n  cursor: default;\n  opacity: 0.5;\n}\n\n.dshmmsp2-switch:focus-visible {\n  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));\n  outline-offset: 2px;\n}\n\n.dshmmsp2-thumb {\n  display: block;\n  width: 16px;\n  height: 16px;\n  border-radius: 50%;\n  corner-shape: round;\n  background: var(--dsw-alias-label-primary-foreground);\n  transition: transform 120ms ease;\n}\n\n.dshmmsp2-switch[aria-checked='false'] .dshmmsp2-thumb {\n  background: var(--dsw-alias-switch-thumb);\n}\n\n.dshmmsp2-switch[aria-checked='true'] .dshmmsp2-thumb {\n  transform: translateX(16px);\n}\n\n.dshmmsp3-preview {\n  position: fixed;\n  top: 0;\n  pointer-events: none;\n}\n\n.dshmmsp3-preview > :first-child {\n  box-sizing: border-box;\n  margin: 0;\n  width: 100%;\n  height: 100%;\n}\n\n.dshmmsp4-checkbox {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 14px;\n  line-height: 20px;\n  color: var(--dsw-alias-label-primary);\n  cursor: pointer;\n}\n\n.dshmmsp4-checkbox input {\n  flex: 0 0 auto;\n  width: 16px;\n  height: 16px;\n  margin: 0;\n  accent-color: var(--dsw-alias-brand-primary);\n  cursor: inherit;\n}\n\n.dshmmsp4-checkbox input:focus-visible {\n  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));\n  outline-offset: 2px;\n}\n\n.dshmmsp4-checkbox:has(input:disabled) {\n  cursor: default;\n  opacity: 0.5;\n}\n";
+		s.textContent = ".dshmmsp9-exits {\n  position: absolute;\n  inset: 0;\n  contain: strict;\n  overflow: clip;\n  pointer-events: none;\n}\n\n.dshmmsp10-preview {\n  position: fixed;\n  top: 0;\n  pointer-events: none;\n}\n\n.dshmmsp10-preview > :first-child {\n  box-sizing: border-box;\n  margin: 0;\n  width: 100%;\n  height: 100%;\n}\n\n/* The on/off appearance keys off aria-checked rather than a parallel class, so\n * the visual state cannot disagree with the state assistive technology reads.\n *\n * The capsule track and circular thumb opt out of the global superellipse. */\n.dshmmsp11-switch {\n  box-sizing: border-box;\n  position: relative;\n  flex: 0 0 auto;\n  width: 36px;\n  height: 20px;\n  padding: 2px;\n  border: 0;\n  border-radius: 999px;\n  corner-shape: round;\n  background: var(--dsw-alias-border-l3);\n  cursor: pointer;\n}\n\n.dshmmsp11-switch[aria-checked='true'] {\n  background: var(--dsw-alias-brand-primary);\n}\n\n.dshmmsp11-switch:disabled {\n  cursor: default;\n  opacity: 0.5;\n}\n\n.dshmmsp11-switch:focus-visible {\n  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));\n  outline-offset: 2px;\n}\n\n.dshmmsp11-thumb {\n  display: block;\n  width: 16px;\n  height: 16px;\n  border-radius: 50%;\n  corner-shape: round;\n  background: var(--dsw-alias-label-primary-foreground);\n  transition: transform 120ms ease;\n}\n\n.dshmmsp11-switch[aria-checked='false'] .dshmmsp11-thumb {\n  background: var(--dsw-alias-switch-thumb);\n}\n\n.dshmmsp11-switch[aria-checked='true'] .dshmmsp11-thumb {\n  transform: translateX(16px);\n}\n\n.dshmmsp12-checkbox {\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 14px;\n  line-height: 20px;\n  color: var(--dsw-alias-label-primary);\n  cursor: pointer;\n}\n\n.dshmmsp12-checkbox input {\n  flex: 0 0 auto;\n  width: 16px;\n  height: 16px;\n  margin: 0;\n  accent-color: var(--dsw-alias-brand-primary);\n  cursor: inherit;\n}\n\n.dshmmsp12-checkbox input:focus-visible {\n  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));\n  outline-offset: 2px;\n}\n\n.dshmmsp12-checkbox:has(input:disabled) {\n  cursor: default;\n  opacity: 0.5;\n}\n";
 		(document.head || document.documentElement).appendChild(s);
 	} catch (e) {}
 })();
@@ -28,8 +28,8 @@ window.__ModuleLoader__.load({
 				for (var e, t, f = 0, n = "", o = arguments.length; f < o; f++) (e = arguments[f]) && (t = r(e)) && (n && (n += " "), n += t);
 				return n;
 			}
-			// \0mmsp-css-module:/Users/kk/Projects/deepseek-harness/packages/client/ui-primitives/src/Checkbox.module.css.js
-			var Checkbox_module_css_default = { "checkbox": "dshmmsp4-checkbox" };
+			// \0mmsp-css-module:css5-Checkbox.module.css.js
+			var _mmsp_css_module_css5_Checkbox_module_css_default = { "checkbox": "dshmmsp12-checkbox" };
 			// ../../deepseek-harness/packages/client/ui-primitives/src/Checkbox.tsx
 			/** Controlled native checkbox with a caller-owned visible and accessible label. */
 			/**
@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
 			*/
 			function Checkbox({ checked, onChange, label, disabled = false, title, className, modalAutofocus = false }) {
 				return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
-					className: clsx(Checkbox_module_css_default.checkbox, className),
+					className: clsx(_mmsp_css_module_css5_Checkbox_module_css_default.checkbox, className),
 					title,
 					children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
 						type: "checkbox",
@@ -58,10 +58,10 @@ window.__ModuleLoader__.load({
 					}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", { children: label })]
 				});
 			}
-			// \0mmsp-css-module:/Users/kk/Projects/deepseek-harness/packages/client/ui-primitives/src/Switch.module.css.js
-			var Switch_module_css_default = {
-				"switch": "dshmmsp2-switch",
-				"thumb": "dshmmsp2-thumb"
+			// \0mmsp-css-module:css6-Switch.module.css.js
+			var _mmsp_css_module_css6_Switch_module_css_default = {
+				"switch": "dshmmsp11-switch",
+				"thumb": "dshmmsp11-thumb"
 			};
 			// ../../deepseek-harness/packages/client/ui-primitives/src/Switch.tsx
 			/**
@@ -83,15 +83,15 @@ window.__ModuleLoader__.load({
 					"aria-label": label,
 					title,
 					disabled,
-					className: clsx(Switch_module_css_default.switch, className),
+					className: clsx(_mmsp_css_module_css6_Switch_module_css_default.switch, className),
 					onClick: () => {
 						onChange(!checked);
 					},
-					children: /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", { className: Switch_module_css_default.thumb })
+					children: /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", { className: _mmsp_css_module_css6_Switch_module_css_default.thumb })
 				});
 			}
-			// \0mmsp-css-module:/Users/kk/Projects/deepseek-harness/packages/client/ui-primitives/src/AnimatedRows.module.css.js
-			var AnimatedRows_module_css_default = { "exits": "dshmmsp1-exits" };
+			// \0mmsp-css-module:css8-AnimatedRows.module.css.js
+			var _mmsp_css_module_css8_AnimatedRows_module_css_default = { "exits": "dshmmsp9-exits" };
 			// ../../deepseek-harness/packages/client/ui-primitives/src/AnimatedRows.tsx
 			/** React-commit-driven movement and entry/exit fades for keyed rows. */
 			const ROW_FADE_MS = 100;
@@ -261,13 +261,13 @@ window.__ModuleLoader__.load({
 						children: this.props.children
 					}), /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
 						ref: this.overlay,
-						className: AnimatedRows_module_css_default.exits,
+						className: _mmsp_css_module_css8_AnimatedRows_module_css_default.exits,
 						"aria-hidden": "true"
 					})] });
 				}
 			};
-			// \0mmsp-css-module:/Users/kk/Projects/deepseek-harness/packages/client/ui-primitives/src/RowDragPreview.module.css.js
-			var RowDragPreview_module_css_default = { "preview": "dshmmsp3-preview" };
+			// \0mmsp-css-module:css7-RowDragPreview.module.css.js
+			var _mmsp_css_module_css7_RowDragPreview_module_css_default = { "preview": "dshmmsp10-preview" };
 			// ../../deepseek-harness/packages/client/ui-primitives/src/useRowDragPreview.ts
 			/** Offscreen row snapshots for native browser dragging. */
 			/**
@@ -309,7 +309,7 @@ window.__ModuleLoader__.load({
 							copy.style.color = style.color;
 							copy.style.paddingInlineStart = style.paddingInlineStart;
 							const image = row.ownerDocument.createElement("div");
-							image.className = clsx(RowDragPreview_module_css_default.preview, className);
+							image.className = clsx(_mmsp_css_module_css7_RowDragPreview_module_css_default.preview, className);
 							image.inert = true;
 							image.setAttribute("aria-hidden", "true");
 							inheritedProperties?.forEach((property) => {

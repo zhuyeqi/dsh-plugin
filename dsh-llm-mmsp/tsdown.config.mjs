@@ -14,12 +14,36 @@
 // card mirrors the Models page with are therefore BUNDLED here from the
 // harness checkout's source through client-primitives.js, with their CSS
 // modules scoped and inlined by the plugin below.
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PRIMITIVES_SHIM = resolve(HERE, 'client-primitives.js')
+
+// Harness checkout holding the ui-primitives SOURCE (the npm copy lags
+// behind and cannot be used). Override with DSH_HARNESS_CHECKOUT when the
+// checkout lives elsewhere; the default assumes a sibling of this repo.
+const HARNESS_CHECKOUT = process.env.DSH_HARNESS_CHECKOUT
+  ?? resolve(HERE, '../../deepseek-harness')
+const PRIMITIVES_SRC_FILES = [
+  'src/Checkbox.tsx', 'src/Switch.tsx', 'src/AnimatedRows.tsx',
+  'src/useRowDragPreview.ts', 'src/icons/index.tsx',
+]
+if (!existsSync(resolve(HARNESS_CHECKOUT, 'packages/client/ui-primitives', PRIMITIVES_SRC_FILES[0]))) {
+  throw new Error(
+    `[llm-mmsp] harness checkout with ui-primitives source not found at ${HARNESS_CHECKOUT}; ` +
+    'set DSH_HARNESS_CHECKOUT=/path/to/deepseek-harness to build the client bundle',
+  )
+}
+// Exact-key alias: `harness-ui-primitives/…` (see client-primitives.js) →
+// the checkout's real source files. The bare-package alias below stays:
+// client.jsx imports '@deepseek-ai/dsh-client-ui-primitives', which must
+// keep resolving to the shim.
+const PRIMITIVES_ALIAS = Object.fromEntries(PRIMITIVES_SRC_FILES.map((file) => [
+  `harness-ui-primitives/${file}`,
+  resolve(HARNESS_CHECKOUT, 'packages/client/ui-primitives', file),
+]))
 
 const CSS_MODULE_PREFIX = '\0mmsp-css-module:'
 
@@ -38,6 +62,9 @@ const CSS_MODULE_PREFIX = '\0mmsp-css-module:'
 function inlineCssModules() {
   const sheets = []
   let fileIndex = 0
+  // Virtual ids carry only an index + basename so the emitted bundle never
+  // leaks absolute dev-machine paths (load() maps them back via `idToPath`).
+  const idToPath = new Map()
   return {
     name: 'mmsp-inline-css-modules',
     resolveId(source, importer) {
@@ -46,11 +73,14 @@ function inlineCssModules() {
       // The `.js` tail keeps tsdown's css-guard (which keys on the
       // `.module.css` suffix of the RESOLVED id) from demanding @tsdown/css;
       // the module is fully virtual and load() answers it as plain JS.
-      return CSS_MODULE_PREFIX + absolute + '.js'
+      const id = `${CSS_MODULE_PREFIX}css${(fileIndex += 1)}-${absolute.split('/').pop()}.js`
+      idToPath.set(id, absolute)
+      return id
     },
     load(id) {
       if (!id.startsWith(CSS_MODULE_PREFIX)) return null
-      const file = id.slice(CSS_MODULE_PREFIX.length).replace(/\.js$/, '')
+      const file = idToPath.get(id)
+      if (file === undefined) return null
       const source = readFileSync(file, 'utf8')
       // Shield spans where `.name` is not a selector: url(...) first (its
       // quotes are part of the payload), then comments, then bare strings.
@@ -113,7 +143,7 @@ export default [
     sourcemap: true,
     clean: false,
     treeshake: true,
-    alias: { '@deepseek-ai/dsh-client-ui-primitives': PRIMITIVES_SHIM },
+    alias: { '@deepseek-ai/dsh-client-ui-primitives': PRIMITIVES_SHIM, ...PRIMITIVES_ALIAS },
     plugins: [inlineCssModules()],
     deps: { neverBundle: ['react', 'react/jsx-runtime'] },
     define: { 'process.env.NODE_ENV': JSON.stringify('production') },

@@ -1,4 +1,4 @@
-import { createKeyGuard as fixed } from '/Users/kk/Projects/deepseek-harness-plugin/dsh-key-guard/engine.js';
+import { createKeyGuard as fixed } from '../../../dsh-key-guard/engine.js';
 import { createKeyGuard as v040 } from './engine-040.mjs';
 import { createKeyGuard as fused } from './engine-050.mjs';
 
@@ -16,7 +16,7 @@ console.log('  与 v0.4.0 行为一致:', JSON.stringify([...strip(v040({}).mask
 // 2) 真实文件零差异（相对 v0.4.0 掩码结果，规范化占位符编号）
 import fs from 'node:fs';
 import path from 'node:path';
-const ROOT = '/Users/kk/Projects/deepseek-harness-plugin';
+const ROOT = path.resolve(import.meta.dirname, '../../..');
 const files = [];
 (function walk(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){if(e.name==='node_modules'||e.name==='.git')continue;const p=path.join(d,e.name);if(e.isDirectory())walk(p);else if(/\.(md|js|mjs|json|yml|yaml|ts)$/.test(e.name)&&fs.statSync(p).size<400_000)files.push(p);}})(ROOT);
 const norm = (s) => s.replace(/<<DSHKEY#\d+>>/g, '<<PH>>');

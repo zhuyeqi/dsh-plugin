@@ -27,13 +27,13 @@
 
 | 文件 | 职责 |
 |---|---|
-| [index.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-orchestrator/index.js) | 插件入口、15 项平铺配置 schema、DSH 0.2.x 生命周期、`systemPrompt.context()` 注入、`assistant/message` 分账与 `planMode` 双向联动 |
-| [router.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-orchestrator/router.js) | 确定性 `/plan` 调度、Strong/Executor/Explorer 解析、容量守卫与三级 Subagent 路由 |
-| [advise.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-orchestrator/advise.js) | 原生 Subagent 顾问协作提示词与连续报错提醒（Amp Oracle 路线） |
-| [state.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-orchestrator/state.js) | 3 相位状态机（`idle` / `plan` / `execute`）、会话级顾问开关覆盖与 v1–v4 → v5 迁移 |
-| [persistence.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-orchestrator/persistence.js) | 原子写盘持久化（`$DSH_HOME/storages/dsh-orchestrator/state.json`） |
-| [routes.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-orchestrator/routes.js) | `/orchestrator/*` 状态查询、会话顾问开关、双向 `/plan` 切换与锁模 HTTP 接口 |
-| [client.js](file:///Users/kk/Projects/deepseek-harness-plugin/dsh-orchestrator/client.js) | 无内部依赖的紧凑工具行胶囊（`conversation.input.left`：原生 `/plan` 切换、顾问开关、锁模，生效模型经 tooltip 展示）与原生 `--dsw-*` 设置页 |
+| [index.js](./index.js) | 插件入口、15 项平铺配置 schema、DSH 0.2.x 生命周期、`systemPrompt.context()` 注入、`assistant/message` 分账与 `planMode` 双向联动 |
+| [router.js](./router.js) | 确定性 `/plan` 调度、Strong/Executor/Explorer 解析、容量守卫与三级 Subagent 路由 |
+| [advise.js](./advise.js) | 原生 Subagent 顾问协作提示词与连续报错提醒（Amp Oracle 路线） |
+| [state.js](./state.js) | 3 相位状态机（`idle` / `plan` / `execute`）、会话级顾问开关覆盖与 v1–v4 → v5 迁移 |
+| [persistence.js](./persistence.js) | 原子写盘持久化（`$DSH_HOME/storages/dsh-orchestrator/state.json`） |
+| [routes.js](./routes.js) | `/orchestrator/*` 状态查询、会话顾问开关、双向 `/plan` 切换与锁模 HTTP 接口 |
+| [client.js](./client.js) | 无内部依赖的紧凑工具行胶囊（`conversation.input.left`：原生 `/plan` 切换、顾问开关、锁模，生效模型经 tooltip 展示）与原生 `--dsw-*` 设置页 |
 
 ---
 

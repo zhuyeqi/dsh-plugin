@@ -108,4 +108,6 @@ node test/run-tests.mjs
 
 `node_modules/` 里的 `@deepseek-ai/*` 链接既可由 `pnpm install` 从 registry 解析,也可以手动指到 deepseek-harness 源码 checkout 的已构建包(`packages/llm/llm`、`packages/util/launch-environment` 等)做离线构建。`node_modules/` 已 gitignore,不参与安装。
 
+client bundle 的 UI 原子(Checkbox/Switch 等)从 harness checkout 的**源码**打包(`client-primitives.js`,npm 上的 primitives 包版本过旧不可用):checkout 根默认取本仓库的兄弟目录 `../deepseek-harness`,位置不同时用 `DSH_HARNESS_CHECKOUT=/path/to/deepseek-harness pnpm bundle` 覆盖。测试用的 react/react-dom 已是本插件 devDependencies,无需再借外部路径。
+
 测试覆盖:请求翻译(system 合并、工具 id 重映射、thinking 回放开关)、流式翻译(text/thinking/tool_call、stop 纠偏、usage 映射)、keep-alive、空响应/流中断/流内错误/HTTP 错误分类、调用方中止、模型元数据、discovery(预置清单直答 + 端点探测)。

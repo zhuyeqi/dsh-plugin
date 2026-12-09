@@ -480,7 +480,7 @@ window.__ModuleLoader__.load({
 修改 `$DSH_HOME/profiles/web/cordis.patch.yml`，追加三行：
 
 ```yaml
-# /Users/kk/.dsh/profiles/web/cordis.patch.yml
+# ~/.dsh/profiles/web/cordis.patch.yml
 - insert:
     - id: quote-cn-service
       name: '@zhuyeqi/dsh-quote-cn/service'
@@ -519,7 +519,7 @@ dsh web
 ### 5.3 settings.yaml（用户级配置）
 
 ```yaml
-# /Users/kk/.dsh/settings.yaml
+# ~/.dsh/settings.yaml
 plugins:
   '@zhuyeqi/dsh-quote-cn/service':
     pollIntervalMs: 3000           # 交易时段更密
