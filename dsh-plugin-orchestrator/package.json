@@ -1,6 +1,6 @@
 {
   "name": "@zhuyeqi/dsh-plugin-orchestrator",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "description": "Lean DSH 0.2.x unified orchestrator: deterministic /plan fusion (Strong in /plan, Executor outside), optional Strong native subagent advisor escalation, and 3-tier native subagent routing.",
   "type": "module",
