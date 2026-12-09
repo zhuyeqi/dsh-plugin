@@ -29,31 +29,31 @@ const REPO_ROOT = resolve(SCRIPT_DIR, '..');
 // 未收录的插件回退为 package.json 的 description。
 // ---------------------------------------------------------------------------
 const CAPABILITIES = {
-  '@zhuyeqi/dsh-plugin-orchestrator': [
+  '@zhuyeqi/dsh-orchestrator': [
     '双向联动原生 /plan：Approve 后确定性切换 Executor 模型与思考档位',
     '报错升档自愈：同模型只调 reasoningEffort，保留服务端 KV Cache',
     '遥测熔断器 + 失败码分层冷却，冷却到期放单探针',
     '原生 Subagent 自动选模（Explorer / Executor），含模态与上下文校验',
   ],
-  '@zhuyeqi/dsh-plugin-key-guard': [
+  '@zhuyeqi/dsh-key-guard': [
     '出站把 AI/LLM API Key 脱敏为 <<DSHKEY#n>>，入站本地还原为真实密钥',
     '全出口守卫：fetch / node:http(s) / 思维链翻译 / 工具 URL',
     'redact 模式永久遮蔽，工具只拿到占位符',
     '热路径优化：前缀预筛、预编译顺序检测器、冻结消息 WeakMap 缓存',
   ],
-  '@zhuyeqi/dsh-plugin-llm-mmsp': [
+  '@zhuyeqi/dsh-llm-mmsp': [
     '原生 MMSP 协议：POST {base}/stream 的 SSE UniEvent + GET {base}/models',
     '开箱预置 penguin-go 路由，凭据读 MMSP_API_KEY，模型页可改可删',
     'thinking / tool_call 完整映射，越界工具 id 自动重映射',
     'tsdown 自包含打包，运行时无需外部 node_modules',
   ],
-  '@zhuyeqi/dsh-plugin-quote-cn': [
+  '@zhuyeqi/dsh-quote-cn': [
     '设置页「行情」自选面板：指数轮询、30 日迷你走势、分时图与 K 线',
     '模型工具 quote_get / quote_search / quote_kline',
     '多源自动降级：腾讯 → 东财 → 新浪，单一上游挂掉不白屏',
     '预留 premium 付费源适配器（长桥 / 富途 / 通联）',
   ],
-  '@zhuyeqi/dsh-plugin-water-reminder': [
+  '@zhuyeqi/dsh-water-reminder': [
     '输入框下方常驻进度条：今日杯数 / 目标 / 下次提醒倒计时',
     '到点右下角浮层提醒，后台标签页联动系统通知',
     'localStorage 按日持久化（water-reminder.v1），跨天自动归零',
@@ -374,7 +374,7 @@ function discoverPluginDirs(root) {
     return [];
   }
   return entries
-    .filter((e) => e.isDirectory() && e.name.startsWith('dsh-plugin-'))
+    .filter((e) => e.isDirectory() && e.name.startsWith('dsh-'))
     .map((e) => e.name)
     .sort()
     .map((name) => ({ dirName: name, dir: join(root, name) }));
@@ -901,7 +901,7 @@ async function main() {
 
   const dirs = discoverPluginDirs(REPO_ROOT);
   if (dirs.length === 0) {
-    console.error(`在 ${REPO_ROOT} 下没有找到 dsh-plugin-* 目录`);
+    console.error(`在 ${REPO_ROOT} 下没有找到 dsh-* 目录`);
     return 1;
   }
 

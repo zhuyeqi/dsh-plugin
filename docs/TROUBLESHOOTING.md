@@ -46,8 +46,8 @@ dsh --profile web --dump-config
 
 不同插件的运行机制、测试脚本与已知边界各有差异，专项问题请参考对应插件文档：
 
-- **[dsh-plugin-orchestrator](../dsh-plugin-orchestrator/README.md)**：提供 `node test/run-tests.mjs`（12 组单元、持久化、硬只读门禁、Worker 池与集成测试）及 `GET /orchestrator/health`、`GET /orchestrator/status` 诊断端点；若启用后未切模，优先查看 `/orchestrator/status` 中的最近路由 trace（常见原因为未配 Executor、图像/窗口能力拦截或 Prompt Cache 守卫判定切模不划算）。
-- **[dsh-plugin-key-guard](../dsh-plugin-key-guard/README.md)**：提供 `node smoke.mjs` 与 `node smoke-egress.mjs` 两组验证脚本；文档内含 `llm/stream` 重入机制、`egress`/翻译/工具 URL 守卫以及已知残余风险与边界说明。
-- **[dsh-plugin-llm-mmsp](../dsh-plugin-llm-mmsp/README.md)**：提供 `node test/run-tests.mjs` 单元测试；文档内含 MMSP 0.5.9+ 工具参数（JSON 文本）、工具 ID 重映射、错误码分类与 `stop` 序列等已知边界说明。
-- **[dsh-plugin-quote-cn](../dsh-plugin-quote-cn/README.md)**：可通过 `pnpm run bundle` 校验产物完整性（`lib/client.js` 需以 `window.__ModuleLoader__.load` 开头）及 `GET /quote-cn/health` 健康检查；文档内含腾讯 → 东财 → 新浪免费数据源降级链及行情延时说明。
-- **[dsh-plugin-water-reminder](../dsh-plugin-water-reminder/README.md)**：纯客户端与轻宿主插件，如卸载后需清理本地残留状态，可手动清除浏览器 `localStorage` 中的 `water-reminder.v1` 键。
+- **[dsh-orchestrator](../dsh-orchestrator/README.md)**：提供 `node test/run-tests.mjs`（12 组单元、持久化、硬只读门禁、Worker 池与集成测试）及 `GET /orchestrator/health`、`GET /orchestrator/status` 诊断端点；若启用后未切模，优先查看 `/orchestrator/status` 中的最近路由 trace（常见原因为未配 Executor、图像/窗口能力拦截或 Prompt Cache 守卫判定切模不划算）。
+- **[dsh-key-guard](../dsh-key-guard/README.md)**：提供 `node smoke.mjs` 与 `node smoke-egress.mjs` 两组验证脚本；文档内含 `llm/stream` 重入机制、`egress`/翻译/工具 URL 守卫以及已知残余风险与边界说明。
+- **[dsh-llm-mmsp](../dsh-llm-mmsp/README.md)**：提供 `node test/run-tests.mjs` 单元测试；文档内含 MMSP 0.5.9+ 工具参数（JSON 文本）、工具 ID 重映射、错误码分类与 `stop` 序列等已知边界说明。
+- **[dsh-quote-cn](../dsh-quote-cn/README.md)**：可通过 `pnpm run bundle` 校验产物完整性（`lib/client.js` 需以 `window.__ModuleLoader__.load` 开头）及 `GET /quote-cn/health` 健康检查；文档内含腾讯 → 东财 → 新浪免费数据源降级链及行情延时说明。
+- **[dsh-water-reminder](../dsh-water-reminder/README.md)**：纯客户端与轻宿主插件，如卸载后需清理本地残留状态，可手动清除浏览器 `localStorage` 中的 `water-reminder.v1` 键。

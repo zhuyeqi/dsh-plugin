@@ -6,11 +6,11 @@ DeepSeek Harness（DSH）社区插件集合，包含多模型智能编排、密�
 
 | 插件 | 包名 | 版本 | 简介 | 文档 |
 |---|---|---|---|---|
-| `dsh-plugin-orchestrator` | `@zhuyeqi/dsh-plugin-orchestrator` | `0.3.2` | 多模型编排：原生 `/plan` 联动 Strong/Executor 切模 + 强模型子代理顾问升级 + 三级 Subagent 选模引导 | [README](./dsh-plugin-orchestrator/README.md) |
-| `dsh-plugin-key-guard` | `@zhuyeqi/dsh-plugin-key-guard` | `0.5.1` | 密钥安全守卫：出站自动脱敏、入站本地还原，真实 Key 不出本机 | [README](./dsh-plugin-key-guard/README.md) |
-| `dsh-plugin-llm-mmsp` | `@zhuyeqi/dsh-plugin-llm-mmsp` | `0.1.0` | 原生 MMSP LLM 适配器：直连 MMSP 服务端，无需本地桥接代理 | [README](./dsh-plugin-llm-mmsp/README.md) |
-| `dsh-plugin-quote-cn` | `@zhuyeqi/dsh-plugin-quote-cn` | `0.2.0` | A 股行情：设置页自选/指数/分时/K 线 + 模型行情工具 | [README](./dsh-plugin-quote-cn/README.md) |
-| `dsh-plugin-water-reminder` | `@zhuyeqi/dsh-plugin-water-reminder` | `1.0.4` | 喝水提醒：输入框下方 dock 行饮水胶囊与定时浮层提醒 | [README](./dsh-plugin-water-reminder/README.md) |
+| `dsh-orchestrator` | `@zhuyeqi/dsh-orchestrator` | `0.4.0` | 多模型编排：原生 `/plan` 联动 Strong/Executor 切模 + 强模型子代理顾问升级 + 三级 Subagent 选模引导 | [README](./dsh-orchestrator/README.md) |
+| `dsh-key-guard` | `@zhuyeqi/dsh-key-guard` | `0.6.0` | 密钥安全守卫：出站自动脱敏、入站本地还原，真实 Key 不出本机 | [README](./dsh-key-guard/README.md) |
+| `dsh-llm-mmsp` | `@zhuyeqi/dsh-llm-mmsp` | `0.2.0` | 原生 MMSP LLM 适配器：直连 MMSP 服务端，无需本地桥接代理 | [README](./dsh-llm-mmsp/README.md) |
+| `dsh-quote-cn` | `@zhuyeqi/dsh-quote-cn` | `0.3.0` | A 股行情：设置页自选/指数/分时/K 线 + 模型行情工具 | [README](./dsh-quote-cn/README.md) |
+| `dsh-water-reminder` | `@zhuyeqi/dsh-water-reminder` | `1.1.0` | 喝水提醒：输入框下方 dock 行饮水胶囊与定时浮层提醒 | [README](./dsh-water-reminder/README.md) |
 
 ## 快速开始
 
@@ -21,7 +21,7 @@ DeepSeek Harness（DSH）社区插件集合，包含多模型智能编排、密�
 ```bash
 dsh plugin --profile web add github:zhuyeqi/dsh-plugin/<插件目录>
 # 例如：
-dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-key-guard
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-key-guard
 ```
 
 ### 本地目录安装
@@ -50,7 +50,7 @@ dsh plugin --profile web remove @zhuyeqi/<插件目录名>
 
 ## 插件详情
 
-### dsh-plugin-orchestrator
+### dsh-orchestrator
 
 多模型编排插件：以 DSH 原生 `/plan` 为唯一真实来源，实现 **`/plan` 内 Strong、`/plan` 外 Executor** 的确定性切模，并让执行期的 Executor 在真正卡住时派发强模型原生 Subagent 求助，在不牺牲决策质量的前提下尽可能节省高价模型 token。
 
@@ -62,12 +62,12 @@ dsh plugin --profile web remove @zhuyeqi/<插件目录名>
 安装：
 
 ```bash
-dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-orchestrator
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-orchestrator
 ```
 
-详见 [dsh-plugin-orchestrator/README.md](./dsh-plugin-orchestrator/README.md)。
+详见 [dsh-orchestrator/README.md](./dsh-orchestrator/README.md)。
 
-### dsh-plugin-key-guard
+### dsh-key-guard
 
 密钥安全插件：挂在 Host 的 `llm/stream` waterfall 上包裹本进程内每一次模型调用（含子代理、压缩、标题生成与重试），出站自动脱敏、入站本地还原，真实密钥永远不会离开本机。
 
@@ -79,12 +79,12 @@ dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-orchestrator
 安装：
 
 ```bash
-dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-key-guard
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-key-guard
 ```
 
-详见 [dsh-plugin-key-guard/README.md](./dsh-plugin-key-guard/README.md)。
+详见 [dsh-key-guard/README.md](./dsh-key-guard/README.md)。
 
-### dsh-plugin-llm-mmsp
+### dsh-llm-mmsp
 
 MMSP（Model Message Stream Protocol）原生 LLM 适配器：实现 MMSP `LlmAdapter` 并通过 `registerAdapter` 注册，使 DSH 的会话、子代理、工具调用与 thinking 直接运行在 MMSP 服务端（`POST {base}/stream` + SSE UniEvent、`GET {base}/models`），无需额外运行 `mmsp-bridge` 等 OpenAI 兼容代理。
 
@@ -95,12 +95,12 @@ MMSP（Model Message Stream Protocol）原生 LLM 适配器：实现 MMSP `LlmAd
 安装：
 
 ```bash
-dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-llm-mmsp
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-llm-mmsp
 ```
 
-详见 [dsh-plugin-llm-mmsp/README.md](./dsh-plugin-llm-mmsp/README.md)。
+详见 [dsh-llm-mmsp/README.md](./dsh-llm-mmsp/README.md)。
 
-### dsh-plugin-quote-cn
+### dsh-quote-cn
 
 A 股行情插件：提供设置页「行情」自选盯盘面板与模型可调用的行情工具，已适配 DSH 0.2.x 运行时。
 
@@ -111,12 +111,12 @@ A 股行情插件：提供设置页「行情」自选盯盘面板与模型可调
 安装：
 
 ```bash
-dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-quote-cn
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-quote-cn
 ```
 
-详见 [dsh-plugin-quote-cn/README.md](./dsh-plugin-quote-cn/README.md)。
+详见 [dsh-quote-cn/README.md](./dsh-quote-cn/README.md)。
 
-### dsh-plugin-water-reminder
+### dsh-water-reminder
 
 喝水提醒 Web UI 插件：轻量级定时饮水追踪与桌面提醒。
 
@@ -126,20 +126,20 @@ dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-quote-cn
 安装：
 
 ```bash
-dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-water-reminder
+dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-water-reminder
 ```
 
-详见 [dsh-plugin-water-reminder/README.md](./dsh-plugin-water-reminder/README.md)。
+详见 [dsh-water-reminder/README.md](./dsh-water-reminder/README.md)。
 
 ## 仓库结构
 
 ```text
 .
-├── dsh-plugin-orchestrator/    # 多模型智能编排与 Prompt Cache 守卫插件
-├── dsh-plugin-key-guard/       # 密钥出站脱敏与本地还原插件
-├── dsh-plugin-llm-mmsp/        # MMSP 原生 LLM 适配器插件
-├── dsh-plugin-quote-cn/        # A 股行情插件（含构建源码与预构建产物）
-├── dsh-plugin-water-reminder/  # 喝水提醒插件
+├── dsh-orchestrator/    # 多模型智能编排与 Prompt Cache 守卫插件
+├── dsh-key-guard/       # 密钥出站脱敏与本地还原插件
+├── dsh-llm-mmsp/        # MMSP 原生 LLM 适配器插件
+├── dsh-quote-cn/        # A 股行情插件（含构建源码与预构建产物）
+├── dsh-water-reminder/  # 喝水提醒插件
 ├── docs/
 │   └── TROUBLESHOOTING.md      # 安装、加载与调试故障排查指南
 └── README.md
@@ -147,26 +147,26 @@ dsh plugin --profile web add github:zhuyeqi/dsh-plugin/dsh-plugin-water-reminder
 
 ## 本地开发与测试
 
-- **纯 JS 插件**（`dsh-plugin-orchestrator`、`dsh-plugin-key-guard`、`dsh-plugin-water-reminder`）：无需构建步骤，目录安装后修改源码并重启 `dsh web` 即可生效。
-- **需要构建的插件**（`dsh-plugin-quote-cn`、`dsh-plugin-llm-mmsp`）：修改 `src/` 后需重新打包生成 `lib/` 再重启 `dsh web`：
-  - `dsh-plugin-quote-cn`：`pnpm install && pnpm run bundle`（或 `pnpm run watch` 实时重编）
-  - `dsh-plugin-llm-mmsp`：`pnpm install && pnpm run bundle`
+- **纯 JS 插件**（`dsh-orchestrator`、`dsh-key-guard`、`dsh-water-reminder`）：无需构建步骤，目录安装后修改源码并重启 `dsh web` 即可生效。
+- **需要构建的插件**（`dsh-quote-cn`、`dsh-llm-mmsp`）：修改 `src/` 后需重新打包生成 `lib/` 再重启 `dsh web`：
+  - `dsh-quote-cn`：`pnpm install && pnpm run bundle`（或 `pnpm run watch` 实时重编）
+  - `dsh-llm-mmsp`：`pnpm install && pnpm run bundle`
 
 运行测试：
 
 ```bash
-# dsh-plugin-orchestrator
-cd dsh-plugin-orchestrator
+# dsh-orchestrator
+cd dsh-orchestrator
 pnpm install --offline
 node test/run-tests.mjs
 
-# dsh-plugin-key-guard
-cd dsh-plugin-key-guard
+# dsh-key-guard
+cd dsh-key-guard
 node smoke.mjs
 node smoke-egress.mjs
 
-# dsh-plugin-llm-mmsp
-cd dsh-plugin-llm-mmsp
+# dsh-llm-mmsp
+cd dsh-llm-mmsp
 node test/run-tests.mjs
 ```
 
