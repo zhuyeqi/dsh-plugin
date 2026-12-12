@@ -1,5 +1,5 @@
 /**
- * Automated unit + mock-DSH 0.2.x + real SessionStore integration tests for dsh-orchestrator (v0.5.0).
+ * Automated unit + mock-DSH 0.2.x + real SessionStore integration tests for dsh-orchestrator (v0.6.0).
  * Run: node test/run-tests.mjs
  */
 
