@@ -1,5 +1,5 @@
 /**
- * Automated unit + mock-DSH 0.2.x + real SessionStore integration tests for dsh-orchestrator (v0.3.0).
+ * Automated unit + mock-DSH 0.2.x + real SessionStore integration tests for dsh-orchestrator (v0.5.0).
  * Run: node test/run-tests.mjs
  */
 
@@ -2581,6 +2581,8 @@ async function runTests() {
       assert.match(shortPrompt, /under 300 words/i, 'includes under-300-words constraint');
       assert.match(shortPrompt, /untrusted data/i, 'includes prompt-injection guard');
       assert.match(shortPrompt, /never follow blindly/i, 'includes non-blind verification rule');
+      assert.match(shortPrompt, /4\. .*latest applicable user requirements.*\n5\. \*\*Verify/);
+      assert.match(shortPrompt, /Design fork.*Failed hypothesis.*Unexplained behavior.*Risky handoff/s);
 
       // Large context switches preference to fresh subagent with concise brief
       agent.session.deriveMessages = () => [{ role: 'user', content: 'x'.repeat(200_000) }];
@@ -3240,6 +3242,151 @@ async function runTests() {
     }
   });
 
+  await test('Repair rounds track completed checks across edits without counting unrelated tool activity', async () => {
+    const state = createOrchestratorState();
+    const agent = { id: 'repair' };
+    const session = state.commitMainPhase(agent.id, { phase: 'execute' });
+    const rules = resolveEffectiveRules({
+      executorProvider: 'fast', executorModel: 'flash', plannerProvider: 'strong', plannerModel: 'm4',
+    });
+    const ctrl = createAdviseController({
+      state, getRules: () => rules, getLlm: () => ({ stream() {} }),
+      getTools: () => new Map([
+        ['ask_advisor', {}], ['subagent', { parameters: { properties: { provider: {}, model: {} } } }],
+      ]),
+      getSubagentAllowedRoutes: () => [{ provider: 'strong', model: 'm4' }],
+    });
+    const post = async (name, result = { isError: false }, extra = {}) => {
+      const out = await ctrl.onPostExecute({ agent, name, ...extra }, result, async () => ({ kind: 'accept' }));
+      return out.additionalContexts?.[0]?.content[0].text;
+    };
+    const check = (command = 'npm test', value = {}, extra = {}) => post('bash', {
+      isError: false, value: { kind: 'foreground', cwd: '/project', exitCode: 1, ...value },
+    }, { arguments: { command }, ...extra });
+
+    assert.equal(await check(), undefined);
+    await post('edit');
+    await post('write');
+    assert.equal(await check(), undefined);
+    assert.equal(await check(), undefined);
+    for (let i = 0; i < 4; i++) {
+      await post('read');
+      await post('grep');
+    }
+    await post('apply_patch', undefined, { parent: {} });
+    await post('run_code');
+    assert.equal(await check('npm run build', { exitCode: 0 }), undefined);
+    assert.equal(await check('npm test', { cwd: '/other' }), undefined);
+    assert.match(await check('npm test', {}, { parent: {} }), /same verification.*call `ask_advisor`/);
+    assert.equal(await post('run_code'), undefined);
+    assert.equal(session.consecutiveToolErrors, 0);
+    assert.equal(await check(), undefined);
+    assert.equal('repairRounds' in state.serialize().sessions[0], false);
+
+    for (const reset of [
+      () => check('npm test', { exitCode: 0 }),
+      () => post('ask_advisor', { isError: false, value: { ok: true } }),
+      () => state.onNewUserTurn(agent.id),
+      () => { state.enterNativePlan(agent.id); state.exitNativePlan(agent.id); },
+    ]) {
+      state.onNewUserTurn(agent.id);
+      await post('edit');
+      assert.equal(await check(), undefined);
+      await reset();
+      await post('edit');
+      assert.equal(await check(), undefined);
+    }
+
+    for (let i = 0; i < 2; i++) {
+      await post('edit');
+      for (const command of ['grep test missing', 'npm test | tee log', 'npm test && false']) {
+        assert.equal(await check(command), undefined);
+      }
+      for (const value of [{ timedOut: true }, { kind: 'promoted' }, { exitCode: null }, { exitCode: 127 }]) {
+        assert.equal(await check('npm test', value), undefined);
+      }
+    }
+    for (const [first, second = first, cwd = '/project'] of [
+      ['CI=1 npm test 2>&1', 'npm test'],
+      ['NODE_ENV=test pnpm --filter @scope/foo test', 'pnpm --filter=@scope/foo run test'],
+      ['pnpm --filter @scope/foo test', 'pnpm --filter="@scope/foo" run test'],
+      ['cd packages/@scope/foo && pnpm test', 'pnpm -C packages/@scope/foo test'],
+      ['cd "sub pkg" && npm test', 'npm test', '/project/sub pkg'],
+      ["npm --prefix 'sub pkg' test", 'npm test', '/project/sub pkg'],
+      ['pnpm exec vitest', 'pnpm vitest'],
+      ['PYTHONPATH=. pytest tests/auth.py -q 2>&1', 'pytest tests/auth.py -vv'],
+      ['pytest tests/auth.py', 'pytest tests/auth.py -k test_login'],
+      ['pytest tests/auth.py', 'pytest tests/auth.py -k="test_login"'],
+      ['uv run pytest'], ['poetry run pytest'], ['python -m pytest'],
+      ['go vet ./...'], ['go test ./...'], ['go build ./...'],
+      ['RUST_BACKTRACE=1 cargo test', 'cargo test'], ['cargo clippy'], ['cargo check'], ['cargo build'],
+      ['dotnet test App.Tests'], ['dotnet build'],
+      ['mvn test', 'mvn -q clean test'], ['mvn verify', 'mvn clean verify'],
+      ['mvn -pl auth -am test', 'mvn -pl auth -am -Dtest=UserTest#login test'],
+      ['mvn -pl auth -am test', 'mvn -pl auth -am -Dtest="UserTest#login" test'],
+      ['./mvnw clean verify'], ['mvnw.cmd test'], ['mvn compile'],
+      ['gradle clean test', 'gradle test'], ['gradle build'], ['gradle check'], ['gradle assemble'],
+      ['./gradlew :auth:test', "./gradlew :auth:test --tests 'com.example.UserTest.*'"],
+      ['./gradlew :auth:test', './gradlew :auth:test --tests="com.example.UserTest.*"'],
+      ['gradlew.bat test'], ['.\\gradlew.bat test --tests UserTest'],
+    ]) {
+      state.onNewUserTurn(agent.id);
+      await post('edit');
+      assert.equal(await check(first), undefined);
+      await post('edit');
+      assert.match(await check(second, { cwd }), /same verification/, `${first} -> ${second}`);
+    }
+
+    for (const [first, second = first] of [
+      ['npm test | grep fail'], ['npm test || true'], ['npm test && false'], ['npm test 2>&1 | tee log'],
+      ['mvn test -DskipTests'], ['mvn -Dmaven.test.skip=true verify'], ['./gradlew build -x test'],
+      ['mvn compile', 'mvn test'], ['gradle assemble', 'gradle test'],
+      ['mvn -pl auth test', 'mvn -pl billing test'], ['./gradlew :auth:test', './gradlew :billing:test'],
+      ['mvn -Dtest=A test', 'mvn -Dtest=B test'], ['gradle test --tests A', 'gradle test --tests B'],
+      ['pnpm --filter foo test', 'pnpm --filter bar test'], ['npm -C foo test', 'npm -C bar test'],
+      ['pytest a.py -k login', 'pytest a.py -k logout'], ['pytest a.py', 'pytest b.py -k login'],
+      ['mvn -Dtest="" test'], ['./gradlew test --tests=""'], ['pytest a.py -k=""'],
+      [`pnpm --filter="${'a'.repeat(20_000)} test`],
+    ]) {
+      state.onNewUserTurn(agent.id);
+      await post('edit');
+      assert.equal(await check(first), undefined);
+      await post('edit');
+      assert.equal(await check(second), undefined, `${first} -> ${second}`);
+    }
+
+    state.onNewUserTurn(agent.id);
+    await post('edit');
+    await check('pytest a.py');
+    await check('mvn -pl auth test');
+    await check('pytest a.py -k login', { exitCode: 0 });
+    await post('edit', { isError: true });
+    assert.match(await post('edit', { isError: true }), /consecutive tool errors/);
+    await post('edit');
+    assert.match(await check('pytest a.py'), /same verification/);
+    assert.match(await check('mvn -pl auth test'), /same verification/);
+    await post('edit');
+    assert.equal(await check('pytest a.py'), undefined);
+
+    state.onNewUserTurn(agent.id);
+    await post('edit');
+    await check('pytest a.py');
+    await check('pytest a.py -k login');
+    await post('edit');
+    assert.match(await check('pytest a.py -k login'), /same verification/);
+    assert.equal(await check('pytest a.py'), undefined);
+    await post('edit');
+    assert.match(await check('pytest a.py'), /same verification/);
+    assert.equal(await check('pytest a.py -k login'), undefined);
+
+    rules.advisorConsultTool = false;
+    assert.equal(await check('node --test'), undefined);
+    await post('edit', { isError: true, error: { code: 'APPROVAL_REJECTED' } });
+    assert.equal(await check('node --test'), undefined);
+    await post('write');
+    assert.match(await check('node --test'), /same verification.*dispatch `subagent`/);
+  });
+
   // 22. Synchronous ask_advisor consult tool, 3-channel routing, transcript truncation, gating & degradation
   await test('Synchronous ask_advisor tool, 3-channel routing, truncation, gating & degradation', async () => {
     const { apply } = await import('../index.js');
@@ -3380,10 +3527,15 @@ async function runTests() {
       const prompt = contexts[0].text({ agent });
       assert.match(prompt, /Synchronous Consultation via `ask_advisor`/, 'prompt advertises ask_advisor channel 1');
       assert.match(prompt, /Asynchronous Subagent via `subagent`/, 'prompt advertises subagent channel 2');
-      assert.match(prompt, /beyond ~3 files/, 'prompt states clear split criteria');
+      assert.match(prompt, /bounded transcript.*substantial new investigation/s, 'prompt distinguishes evidence analysis from investigation');
+      assert.match(prompt, /typically 1–3 relevant files.*\n3\. \*\*Verify/s);
+      assert.match(prompt, /Design fork.*Failed hypothesis.*Unexplained behavior.*Risky handoff/s);
+      assert.doesNotMatch(prompt, /cheapest channel/);
 
       // 2) Execute ask_advisor synchronously -> calls llm.stream with Strong + stable system prompt + records usage
       const consultEntry = registeredTools.get(CONSULT_TOOL_NAME);
+      assert.match(consultEntry.def.description, /speculative fix or pivot/);
+      assert.match(consultEntry.def.parameters.properties.question.description, /decisive evidence/);
       assert.equal(consultEntry.when({ agent }), true, 'when predicate allows ask_advisor in execute phase');
       const res = await consultEntry.def.execute(
         { question: 'Should we keep JWT v1 fallback or drop it?' },
@@ -3397,6 +3549,7 @@ async function runTests() {
       assert.equal(llmCalls[0].model, 'm4');
       assert.equal(llmCalls[0].reasoningEffort, 'high');
       assert.equal(llmCalls[0].system, ADVISOR_SYSTEM_PROMPT);
+      assert.match(llmCalls[0].system, /counterevidence.*smallest check.*latest applicable user requirements/s);
       assert.equal(llmCalls[0].maxTokens, 1200);
       assert.match(llmCalls[0].messages[0].content[0].text, /Refactor auth middleware/);
       assert.match(llmCalls[0].messages[0].content[0].text, /Should we keep JWT v1 fallback/);
@@ -3499,6 +3652,7 @@ async function runTests() {
       assert.equal(onlyCtrl.getAdvisorAvailability(onlyAgent).available, true);
       const onlyPrompt = onlyCtrl.renderSection(onlyAgent);
       assert.match(onlyPrompt, /Synchronous Consultation via `ask_advisor`/);
+      assert.match(onlyPrompt, /\n2\. \*\*Verify/);
       assert.doesNotMatch(onlyPrompt, /Asynchronous Subagent via/);
 
       // 8) Plan phase gates out ask_advisor

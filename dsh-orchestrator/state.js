@@ -146,6 +146,7 @@ function createSessionRecord(sessionId, meta = {}) {
     recentToolErrors: [],
     adviseNudgedThisStreak: false,
     advisorUnavailableThisTurn: false,
+    repairRounds: null,
     executeToolSteps: 0,
     executeHadMutation: false,
     advisorCalls: 0,
@@ -268,6 +269,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
 
   function setSessionAdvise(sessionId, enabled) {
     const s = getOrCreateSession(sessionId);
+    s.repairRounds = null;
     s.adviseOverride = typeof enabled === 'boolean' ? enabled : null;
     s.lastUpdatedAt = Date.now();
     notify();
@@ -280,6 +282,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
       s.nativePlanActive = nativePlanActive;
     }
     if (VALID_PHASES.has(phase)) {
+      if (s.phase !== phase) s.repairRounds = null;
       s.phase = phase;
     }
     if (typeof reason === 'string') {
@@ -292,6 +295,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
 
   function enterNativePlan(sessionId, reason = 'native-plan:enter') {
     const s = getOrCreateSession(sessionId);
+    s.repairRounds = null;
     s.nativePlanActive = true;
     s.phase = 'plan';
     s.consecutiveToolErrors = 0;
@@ -308,6 +312,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
 
   function exitNativePlan(sessionId, { switched = true, reason = 'native-plan:approved' } = {}) {
     const s = getOrCreateSession(sessionId);
+    s.repairRounds = null;
     s.nativePlanActive = false;
     s.phase = switched ? 'execute' : 'idle';
     s.consecutiveToolErrors = 0;
@@ -326,6 +331,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     const s = sessions.get(sessionId);
     if (!s || s.isSubagent) return null;
     const nextActive = Boolean(active);
+    if (nextActive || s.nativePlanActive) s.repairRounds = null;
     if (nextActive) {
       if (!s.nativePlanActive || s.phase !== 'plan') {
         s.nativePlanActive = true;
@@ -344,6 +350,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
 
   function onNewUserTurn(sessionId, { nativePlanActive } = {}) {
     const s = getOrCreateSession(sessionId);
+    s.repairRounds = null;
     if (typeof nativePlanActive === 'boolean') {
       s.nativePlanActive = nativePlanActive;
     }
@@ -358,12 +365,34 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     return s;
   }
 
+  function recordRepairStep(sessionId, step) {
+    const s = getSession(sessionId);
+    if (!s || s.phase !== 'execute' || s.nativePlanActive || s.isSubagent || s.locked) return false;
+    if (step.edited) {
+      s.repairRounds ??= { revision: 0, failures: new Map() };
+      s.repairRounds.revision++;
+      return false;
+    }
+    if (!s.repairRounds) return false;
+    const { revision, failures } = s.repairRounds;
+    if (step.passed) {
+      failures.delete(step.check);
+      return false;
+    }
+    // A narrower failure can confirm a broader one, but a narrow pass cannot clear it.
+    const prev = failures.get(step.check) ?? (step.broad ? failures.get(step.broad) : undefined);
+    if (prev && prev.revision !== revision) return [step.check, step.broad];
+    failures.set(step.check, { revision, broad: step.broad });
+    return false;
+  }
+
   function recordToolOutcome(sessionId, isError = false, { mutated = false, resetWindow = false } = {}) {
     const s = getSession(sessionId);
     if (!s || s.isSubagent) {
       return { consecutiveToolErrors: 0, recentErrorCount: 0, executeToolSteps: 0, executeHadMutation: false };
     }
     if (resetWindow) {
+      s.repairRounds = null;
       s.consecutiveToolErrors = 0;
       s.recentToolErrors = [];
       s.adviseNudgedThisStreak = false;
@@ -414,10 +443,20 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     return true;
   }
 
-  function markAdviseNudged(sessionId) {
+  function markAdviseNudged(sessionId, repeatedCheck) {
     const s = getSession(sessionId);
     if (!s || s.isSubagent) return false;
     s.adviseNudgedThisStreak = true;
+    if (Array.isArray(repeatedCheck) && s.repairRounds) {
+      const [exact, broad] = repeatedCheck;
+      for (const [k, v] of s.repairRounds.failures) {
+        if (k === exact || (broad && k === broad) || v.broad === exact) {
+          s.repairRounds.failures.delete(k);
+        }
+      }
+    } else if (repeatedCheck) {
+      s.repairRounds?.failures.delete(repeatedCheck);
+    }
     // Clear already-nudged failures so recovering and hitting one later error
     // does not immediately re-trigger an oscillation nudge from stale errors.
     s.recentToolErrors = [];
@@ -533,6 +572,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     const s = getOrCreateSession(sessionId);
     s.locked = Boolean(locked);
     if (s.locked) {
+      s.repairRounds = null;
       s.lastDecisionReason = 'bypass:session-locked';
     }
     s.lastUpdatedAt = Date.now();
@@ -684,6 +724,7 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     exitNativePlan,
     syncNativePlan,
     onNewUserTurn,
+    recordRepairStep,
     recordToolOutcome,
     resetPeriodicReviewCounter,
     markAdviseNudged,

@@ -13,10 +13,13 @@
      | 通道 | 适用场景 | 机制 |
      |---|---|---|
      | 0. 直接执行 | 琐碎改动、按已批准 `/plan` 推进 | Executor 直接处理，不升级 |
-     | 1. `ask_advisor` 同步咨询 | 问题明确、证据已在上下文（或自读 1–3 个文件即可补齐）的方案权衡、报错诊断、交卷前快速核查 | 插件自注册无工具强模型单次调用（Anthropic Advisor Tool 模式），带对话转录同步返回 ≤300 词建议，无 Subagent 异步往返；超 `advisorConsultContextTokens`（默认 60K）自动截断早期工具输出 |
-     | 2. 原生 `subagent` | 需要读取 >3 个新文件、搜索/跑命令验证或长篇产出 | 独立上下文异步排查；注：Desktop 预设对 `subagent_fork` 关闭显式选模，因此 `ask_advisor` 承担原 fork 的「透视现场」定位，仅在前端放行 fork 选模时才回退 `subagent_fork` |
+     | 1. `ask_advisor` 同步咨询 | 重大设计分歧、修复假设失效、证据矛盾或高风险交付前复核 | 少量缺失证据先自行补读（通常 1–3 个文件，并非硬上限）。顾问只读分析有限的对话转录；问题中应附上关键证据和已尝试的方案。超 `advisorConsultContextTokens`（默认 60K）自动截断早期工具输出 |
+     | 2. 原生 `subagent` | 需要独立检索、大量阅读或运行命令收集新证据 | 独立上下文异步排查；注：Desktop 预设对 `subagent_fork` 关闭显式选模，因此 `ask_advisor` 承担原 fork 的「透视现场」定位，仅在前端放行 fork 选模时才回退 `subagent_fork` |
    - **缓存无损动态注入**：优先通过宿主 `systemPrompt.context({ required: true })`（runtime-context snapshot，仅在变化时追加到历史尾部）注入顾问与子代理选模指引，既在 `includeRuntimeContext: false` 部署下保持生效，又避免重写 node 0 击穿主模型 Prompt Cache；
-   - **结构化只读顾问契约**：覆盖卡壳、换方案前、非琐碎多文件改动交卷前终审，明确约束顾问**只读不改盘、≤300 词三段式输出、防间接提示词注入、实测事实优先不盲从**；
+   - **结构化只读顾问契约**：要求顾问区分事实和假设、主动寻找反证；证据不足时提出能区分不同解释的最小验证步骤。回复限 300 词以内，执行者以实测结果为准；
+   - **修复轮次提醒**：同一用户回合内，两轮编辑后相关前台验证均失败则提醒求助。读取、搜索和普通工具报错提醒不清除验证记录；未重新编辑的重跑不累计。提醒只消费命中的失败记录，咨询成功或切换阶段会重置全部轮次。
+     - 按工作目录、运行器、任务和模块区分验证。支持 Maven、Gradle 及 Wrapper，以及 Node.js、Python、Go、Rust、.NET 和 Make 的常见命令。识别简单环境变量前缀、`cd … &&`、包管理器目录参数和尾部 `2>&1`；不推断管道、任意组合命令或后台任务的结果。
+     - 同一目标加 `pytest -k`、Maven `-Dtest=` 或 Gradle `--tests` 缩小范围后仍失败，可与此前未筛选的失败关联。通过仅清除精确匹配的记录，单测通过不会清除整组失败。
    - **振荡检测 + 可选步数检查点 + 故障静默降级**：除连续 2 次非人为工具报错外，额外捕获最近 6 次工具调用 ≥3 次失败的“改-测振荡”循环；`ask_advisor` 可用时提醒优先推荐同步咨询，不可用时回退 `subagent`；支持可选 `periodicReviewSteps`（默认 `0` 关闭）；顾问调用自身失败时注入降级提醒并停止本回合重复重试；
    - **角色分账与软预算护栏**：监听 `assistant/message` 与 `ask_advisor` 的 `usage` 按角色（`planner` / `executor` / `advisor` / `explorer`）汇总步数、Token 与缓存命中；支持可选 `advisorMaxCallsPerSession` 与 `advisorBudgetTokens` 软上限，超额后暂停自动提醒与同步咨询并在 Dock 精准提示原因。
 
@@ -28,13 +31,14 @@
 
 ---
 
-## 模块结构（8 个源码文件，纯 ESM、零构建）
+## 模块结构（9 个源码文件，纯 ESM、零构建）
 
 | 文件 | 职责 |
 |---|---|
 | [index.js](./index.js) | 插件入口、18 项平铺配置 schema、DSH 0.2.x 生命周期、`systemPrompt.context()` 注入、`ask_advisor` 工具注册、`assistant/message` 分账与 `planMode` 双向联动 |
 | [router.js](./router.js) | 确定性 `/plan` 调度、Strong/Executor/Explorer 解析、容量守卫与三级 Subagent 路由 |
-| [advise.js](./advise.js) | 三通道顾问分流提示词、连续报错/振荡提醒与可用性诊断 |
+| [advise.js](./advise.js) | 三通道顾问分流提示词、修复轮次/连续报错/振荡提醒与可用性诊断 |
+| [verification.js](./verification.js) | 前台验证命令规范化解析与缩圈失败关联（Node / Python / Java / Go / Rust / .NET / Make） |
 | [consult.js](./consult.js) | `ask_advisor` 同步强模型咨询工具（对话转录、超长截断、流式收集与分账） |
 | [state.js](./state.js) | 3 相位状态机（`idle` / `plan` / `execute`）、会话级顾问开关覆盖与 v1–v4 → v5 迁移 |
 | [persistence.js](./persistence.js) | 原子写盘持久化（`$DSH_HOME/storages/dsh-orchestrator/state.json`） |

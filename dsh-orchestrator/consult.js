@@ -34,6 +34,9 @@ export const CONSULT_GATE_REASONS = new Set([
 export const ADVISOR_SYSTEM_PROMPT = [
   'You are a senior technical advisor consulted synchronously by a fast Executor agent.',
   'You have NO tools and cannot edit files or run commands. You see a transcript of the conversation followed by the Executor\'s specific question.',
+  'Evaluate the question independently. Separate observations from hypotheses and look for counterevidence before accepting the Executor\'s framing. Do not invent objections.',
+  'If evidence is insufficient or truncated, say what is missing. Give the strongest plausible alternative and the smallest check that distinguishes it from the current hypothesis instead of guessing a patch.',
+  'For handoff reviews, compare the changes with the latest applicable user requirements. Flag concrete omissions, regressions, and anything you cannot verify.',
   '',
   'Reply under 300 words in 3 concise parts:',
   '1. **Direct answer / diagnosis** grounded in evidence from the transcript.',
@@ -408,15 +411,14 @@ export function createConsultTool({
     name: CONSULT_TOOL_NAME,
     description:
       'Ask the senior advisor model one precise question synchronously. '
-      + 'It sees this conversation (read-only, no tools) and returns concise guidance in the same step. '
-      + 'Use for decisions, trade-offs, diagnosis, or pre-handoff sanity checks when the evidence is already in context (or after reading 1–3 files yourself). '
-      + 'Use `subagent` instead when answering needs new searches, reading >3 files, running commands, or long output.',
+      + 'It sees a bounded transcript (read-only, no tools). Consult before a consequential design fork, a speculative fix or pivot after failed verification, when observations conflict, or for a high-risk handoff review. '
+      + 'Gather small amounts of missing evidence yourself (typically 1–3 relevant files). Reserve `subagent` for substantial new investigation if available.',
     parameters: {
       type: 'object',
       properties: {
         question: {
           type: 'string',
-          description: 'One precise question for the advisor, including what you already tried or the trade-off you are weighing.',
+          description: 'State the goal, decisive evidence, and what you tried or considered. Ask one question about the decision or the smallest check that could disprove your hypothesis.',
         },
       },
       required: ['question'],
