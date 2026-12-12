@@ -10,6 +10,7 @@ const MAX_PERSISTED_SESSIONS = 100;
 const SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const VALID_PHASES = new Set(['idle', 'plan', 'execute']);
 const RECENT_TOOL_WINDOW = 6;
+export const REPAIR_NUDGE_ROUNDS = [2, 4, 8];
 const KNOWN_USAGE_ROLES = new Set(['planner', 'executor', 'advisor', 'explorer', 'baseline']);
 
 /**
@@ -369,20 +370,48 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     const s = getSession(sessionId);
     if (!s || s.phase !== 'execute' || s.nativePlanActive || s.isSubagent || s.locked) return false;
     if (step.edited) {
-      s.repairRounds ??= { revision: 0, failures: new Map() };
+      s.repairRounds ??= { revision: 0, failures: new Map(), nudgedGroups: new Set() };
       s.repairRounds.revision++;
+      s.repairRounds.nudgedGroups.clear();
       return false;
     }
     if (!s.repairRounds) return false;
     const { revision, failures } = s.repairRounds;
     if (step.passed) {
-      failures.delete(step.check);
+      for (const [k, v] of failures) {
+        if (k === step.check || v.broad === step.check) failures.delete(k);
+      }
       return false;
     }
-    // A narrower failure can confirm a broader one, but a narrow pass cannot clear it.
-    const prev = failures.get(step.check) ?? (step.broad ? failures.get(step.broad) : undefined);
-    if (prev && prev.revision !== revision) return [step.check, step.broad];
-    failures.set(step.check, { revision, broad: step.broad });
+    const exact = failures.get(step.check);
+    if (exact?.revision === revision) return false;
+    // A broad failure can share a streak with one selector, never with its siblings.
+    const broadEntry = step.broad && failures.get(step.broad);
+    const entry = exact ?? { rounds: 0, nudges: 0, broad: step.broad };
+    entry.rounds++;
+    if (broadEntry && !broadEntry.broad) {
+      entry.rounds = Math.max(entry.rounds, broadEntry.rounds + (broadEntry.revision === revision ? 0 : 1));
+      entry.nudges = Math.max(entry.nudges, broadEntry.nudges);
+      failures.set(step.broad, entry);
+    }
+    entry.revision = revision;
+    failures.set(step.check, entry);
+    const { rounds, nudges } = entry;
+    const nextThreshold = REPAIR_NUDGE_ROUNDS[nudges];
+    if (nextThreshold !== undefined && rounds >= nextThreshold) {
+      if (s.repairRounds.nudgedGroups.has(step.broad ?? step.check)) {
+        // Consume the covered threshold so it won't fire one edit late.
+        entry.nudges++;
+        return false;
+      }
+      return {
+        check: step.check,
+        broad: step.broad,
+        rounds,
+        nudgeNumber: nudges + 1,
+        maxNudges: REPAIR_NUDGE_ROUNDS.length,
+      };
+    }
     return false;
   }
 
@@ -447,15 +476,18 @@ export function createOrchestratorState({ initialSnapshot = null, onChange = und
     const s = getSession(sessionId);
     if (!s || s.isSubagent) return false;
     s.adviseNudgedThisStreak = true;
-    if (Array.isArray(repeatedCheck) && s.repairRounds) {
-      const [exact, broad] = repeatedCheck;
-      for (const [k, v] of s.repairRounds.failures) {
-        if (k === exact || (broad && k === broad) || v.broad === exact) {
-          s.repairRounds.failures.delete(k);
-        }
+    if (repeatedCheck && s.repairRounds) {
+      const { failures } = s.repairRounds;
+      const exact = typeof repeatedCheck === 'string'
+        ? repeatedCheck
+        : Array.isArray(repeatedCheck) ? repeatedCheck[0] : repeatedCheck.check;
+      const entry = failures.get(exact);
+      if (entry) {
+        s.repairRounds.nudgedGroups.add(entry.broad ?? exact);
+        entry.nudges = Number.isInteger(repeatedCheck.nudgeNumber)
+          ? Math.max(entry.nudges, repeatedCheck.nudgeNumber)
+          : entry.nudges + 1;
       }
-    } else if (repeatedCheck) {
-      s.repairRounds?.failures.delete(repeatedCheck);
     }
     // Clear already-nudged failures so recovering and hitting one later error
     // does not immediately re-trigger an oscillation nudge from stale errors.

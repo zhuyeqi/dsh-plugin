@@ -3390,8 +3390,56 @@ async function runTests() {
     assert.match(await check('pytest a.py -k login'), /same verification/);
     assert.equal(await check('pytest a.py'), undefined);
     await post('edit');
-    assert.match(await check('pytest a.py'), /same verification/);
+    assert.equal(await check('pytest a.py'), undefined);
     assert.equal(await check('pytest a.py -k login'), undefined);
+    await post('edit');
+    assert.match(await check('pytest a.py'), /across 4 rounds of edits/);
+    assert.equal(await check('pytest a.py -k login'), undefined);
+
+    for (const commands of [
+      ['pytest a.py', 'pytest a.py -k login', 'pytest a.py -k logout'],
+      ['pytest a.py -k logout', 'pytest a.py -k login', 'pytest a.py'],
+    ]) {
+      state.onNewUserTurn(agent.id);
+      const reminders = [];
+      for (let round = 1; round <= 10; round++) {
+        await post('edit');
+        for (const command of commands) {
+          if (await check(command)) reminders.push(round);
+        }
+        assert.equal(Boolean(await check('mvn -pl auth test')), [2, 4, 8].includes(round));
+      }
+      assert.deepEqual(reminders, [2, 4, 8]);
+    }
+
+    for (const broadFirst of [true, false]) {
+      state.onNewUserTurn(agent.id);
+      await post('edit');
+      assert.equal(await check('pytest a.py -k login'), undefined);
+      await post('edit');
+      if (broadFirst) assert.equal(await check('pytest a.py'), undefined);
+      assert.match(await check('pytest a.py -k login'), /failed after 2 rounds of edits/);
+      if (!broadFirst) assert.equal(await check('pytest a.py'), undefined);
+    }
+
+    state.onNewUserTurn(agent.id);
+    await post('edit');
+    assert.equal(await check('pytest a.py'), undefined);
+    for (let round = 2; round <= 8; round++) {
+      await post('edit');
+      const notice = await check('pytest a.py -k login');
+      assert.equal(Boolean(notice), [2, 4, 8].includes(round));
+    }
+    await post('edit');
+    assert.equal(await check('pytest a.py -k logout'), undefined);
+    await post('edit');
+    assert.match(await check('pytest a.py -k logout'), /failed after 2 rounds of edits/);
+    assert.equal(await check('pytest a.py -k login'), undefined);
+    await check('pytest a.py -k login', { exitCode: 0 });
+    await post('edit');
+    assert.equal(await check('pytest a.py -k login'), undefined);
+    await post('edit');
+    assert.match(await check('pytest a.py -k login'), /failed after 2 rounds of edits/);
 
     state.onNewUserTurn(agent.id);
     await post('str_replace_editor', undefined, { arguments: { command: 'str_replace', path: '/project/a.js' } });
@@ -3465,6 +3513,64 @@ async function runTests() {
     assert.equal(await check('node --test'), undefined);
     await post('write');
     assert.match(await check('node --test'), /same verification.*dispatch `subagent`/);
+
+    rules.advisorConsultTool = true;
+    state.onNewUserTurn(agent.id);
+    const consultNudges = [];
+    for (let round = 1; round <= 20; round++) {
+      await post('edit');
+      const notice = await check('npm test');
+      if (notice) consultNudges.push({ round, notice });
+    }
+    assert.deepEqual(consultNudges.map((n) => n.round), [2, 4, 8]);
+    assert.match(consultNudges[0].notice, /failed after 2 rounds of edits.*call `ask_advisor`/);
+    assert.match(consultNudges[1].notice, /across 4 rounds of edits.*Stop patching blindly.*call `ask_advisor` now/);
+    assert.match(consultNudges[2].notice, /Final reminder.*across 8 rounds of edits.*report the concrete blocker/);
+
+    await post('edit');
+    assert.equal(await check('mvn -pl auth test'), undefined);
+    await post('edit');
+    assert.match(await check('mvn -pl auth test'), /failed after 2 rounds of edits/);
+    assert.equal(await check('npm test'), undefined);
+
+    assert.equal(await check('npm test', { exitCode: 0 }), undefined);
+    await post('edit');
+    assert.equal(await check('npm test'), undefined);
+    await post('edit');
+    assert.match(await check('npm test'), /failed after 2 rounds of edits/);
+
+    state.onNewUserTurn(agent.id);
+    await post('edit');
+    await check('pytest a.py -k login');
+    await check('pytest a.py', { exitCode: 0 });
+    await post('edit');
+    assert.equal(await check('pytest a.py -k login'), undefined);
+
+    state.onNewUserTurn(agent.id);
+    for (let round = 1; round <= 8; round++) {
+      await post('edit');
+      await check('npm test');
+    }
+    await post('edit');
+    assert.equal(await check('npm test'), undefined);
+    await post('ask_advisor', { isError: false, value: { ok: true } });
+    await post('edit');
+    assert.equal(await check('npm test'), undefined);
+    await post('edit');
+    assert.match(await check('npm test'), /failed after 2 rounds of edits/);
+
+    rules.advisorConsultTool = false;
+    state.onNewUserTurn(agent.id);
+    const subagentNudges = [];
+    for (let round = 1; round <= 12; round++) {
+      await post('edit');
+      const notice = await check('node --test');
+      if (notice) subagentNudges.push({ round, notice });
+    }
+    assert.deepEqual(subagentNudges.map((n) => n.round), [2, 4, 8]);
+    assert.match(subagentNudges[0].notice, /failed after 2 rounds of edits.*dispatch `subagent`/);
+    assert.match(subagentNudges[1].notice, /across 4 rounds of edits.*Stop patching blindly.*dispatch `subagent`/);
+    assert.match(subagentNudges[2].notice, /Final reminder.*across 8 rounds of edits.*report the concrete blocker/);
   });
 
   // 22. Synchronous ask_advisor consult tool, 3-channel routing, transcript truncation, gating & degradation

@@ -676,6 +676,51 @@ export function createAdviseController({
     }
   }
 
+  function buildRepairNudge(repeatedCheck, { channel, ref, briefHint = '' }) {
+    const rounds = repeatedCheck?.rounds ?? 2;
+    const nudgeNumber = repeatedCheck?.nudgeNumber ?? 1;
+    const maxNudges = repeatedCheck?.maxNudges ?? 3;
+    const isConsult = channel === 'consult';
+    const suffix = briefHint ? ` ${briefHint}` : '';
+
+    if (nudgeNumber >= maxNudges) {
+      const summary = isConsult
+        ? 'Verification stuck — consult advisor or report blocker (final reminder)'
+        : 'Verification stuck — escalate or report blocker (final reminder)';
+      const action = isConsult
+        ? `Do not keep iterating on the same approach: call ${ref} now with what you tried and what failed, or stop and report the concrete blocker to the user if you cannot converge.`
+        : `Do not keep iterating on the same approach: dispatch ${ref} now, or stop and report the concrete blocker to the user if you cannot converge.${suffix}`;
+      return {
+        summary,
+        text: `Final reminder for this check: the same verification has failed across ${rounds} rounds of edits without converging. ${action}`,
+      };
+    }
+
+    if (nudgeNumber >= 2) {
+      const summary = isConsult
+        ? 'Persistent verification failure — consult advisor now'
+        : 'Persistent verification failure — escalate to advisor now';
+      const action = isConsult
+        ? `Stop patching blindly: unless failures are clearly narrowing, call ${ref} now with the decisive evidence, what you ruled out, and one targeted question before another edit.`
+        : `Stop patching blindly: unless failures are clearly narrowing, dispatch ${ref} now.${suffix}`;
+      return {
+        summary,
+        text: `The same verification has failed across ${rounds} rounds of edits without consulting the advisor. ${action}`,
+      };
+    }
+
+    const summary = isConsult
+      ? 'Repeated verification failure — consider consulting advisor'
+      : 'Repeated verification failure — consider escalating via subagent';
+    const action = isConsult
+      ? `Pause before guessing again: call ${ref} with the decisive evidence, what you tried, and one precise question about the next check.`
+      : `Pause before guessing again: dispatch ${ref}.${suffix}`;
+    return {
+      summary,
+      text: `The same verification failed after ${rounds} rounds of edits. Reconsider the hypothesis before another patch. ${action}`,
+    };
+  }
+
   function buildReminderNotice(summary, text) {
     return {
       id: randomUUID(),
@@ -875,22 +920,22 @@ export function createAdviseController({
         return downstream;
       }
 
-      const cause = repeatedCheck
-        ? 'The same verification failed after two rounds of edits. Reconsider the hypothesis before another patch.'
-        : isConsecutiveFailure
-          ? `You have hit ${consecutiveToolErrors} consecutive tool errors without converging.`
-          : `You have hit ${recentErrorCount} tool failures across your last 6 tool calls (possible edit-test oscillation).`;
-      const summary = repeatedCheck ? 'Repeated verification failure'
-        : isConsecutiveFailure ? 'Consecutive tool errors' : 'Repeated tool failures';
+      const cause = isConsecutiveFailure
+        ? `You have hit ${consecutiveToolErrors} consecutive tool errors without converging.`
+        : `You have hit ${recentErrorCount} tool failures across your last 6 tool calls (possible edit-test oscillation).`;
+      const summary = isConsecutiveFailure ? 'Consecutive tool errors' : 'Repeated tool failures';
       const consult = readConsultCapability(agent);
       if (consult) {
         const consultRef = consult.viaPtc ? `\`${consult.tool}\` (via \`run_code\`)` : `\`${consult.tool}\``;
         if (shouldNudgeError) {
           state.markAdviseNudged(agent.id, repeatedCheck);
-          const notice = buildReminderNotice(
-            `${summary} — consider consulting advisor`,
-            `${cause} Pause before guessing again: call ${consultRef} with the decisive evidence, what you tried, and one precise question about the next check.`,
-          );
+          const { summary: noticeSummary, text: noticeText } = repeatedCheck
+            ? buildRepairNudge(repeatedCheck, { channel: 'consult', ref: consultRef })
+            : {
+              summary: `${summary} — consider consulting advisor`,
+              text: `${cause} Pause before guessing again: call ${consultRef} with the decisive evidence, what you tried, and one precise question about the next check.`,
+            };
+          const notice = buildReminderNotice(noticeSummary, noticeText);
           return appendNotice(downstream, notice);
         }
         if (shouldNudgePeriodic) {
@@ -921,10 +966,13 @@ export function createAdviseController({
         const briefHint = preferredTool === 'subagent_fork'
           ? 'Ask the read-only advisor (reply under 300 words, no edits) to diagnose the root cause from the forked trace and propose concrete verification steps.'
           : 'Send a concise brief (observed error, what you already tried, relevant file paths) and instruct the advisor to stay read-only and reply under 300 words.';
-        const notice = buildReminderNotice(
-          `${summary} — consider escalating via subagent`,
-          `${cause} Pause before guessing again: dispatch ${target}. ${briefHint}`,
-        );
+        const { summary: noticeSummary, text: noticeText } = repeatedCheck
+          ? buildRepairNudge(repeatedCheck, { channel: 'subagent', ref: target, briefHint })
+          : {
+            summary: `${summary} — consider escalating via subagent`,
+            text: `${cause} Pause before guessing again: dispatch ${target}. ${briefHint}`,
+          };
+        const notice = buildReminderNotice(noticeSummary, noticeText);
         return appendNotice(downstream, notice);
       }
 
