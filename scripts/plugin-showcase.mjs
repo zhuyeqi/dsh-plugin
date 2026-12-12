@@ -30,10 +30,10 @@ const REPO_ROOT = resolve(SCRIPT_DIR, '..');
 // ---------------------------------------------------------------------------
 const CAPABILITIES = {
   '@zhuyeqi/dsh-orchestrator': [
-    '双向联动原生 /plan：Approve 后确定性切换 Executor 模型与思考档位',
-    '报错升档自愈：同模型只调 reasoningEffort，保留服务端 KV Cache',
-    '遥测熔断器 + 失败码分层冷却，冷却到期放单探针',
-    '原生 Subagent 自动选模（Explorer / Executor），含模态与上下文校验',
+    '确定性联动原生 /plan：规划期用 Strong，退出后确定性切 Executor',
+    '三通道顾问协作：ask_advisor 同步强模型咨询 + 原生 Subagent 异步排查',
+    '缓存无损动态注入：systemPrompt.context 尾部快照 + 会话单调工具准入',
+    '三级 Subagent 选模引导（Explorer / Executor / Strong）与角色 Token 分账',
   ],
   '@zhuyeqi/dsh-key-guard': [
     '出站把 AI/LLM API Key 脱敏为 <<DSHKEY#n>>，入站本地还原为真实密钥',

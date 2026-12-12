@@ -6,7 +6,7 @@ DeepSeek Harness（DSH）社区插件集合，包含多模型智能编排、密�
 
 | 插件 | 包名 | 版本 | 简介 | 文档 |
 |---|---|---|---|---|
-| `dsh-orchestrator` | `@zhuyeqi/dsh-orchestrator` | `0.4.0` | 多模型编排：原生 `/plan` 联动 Strong/Executor 切模 + 强模型子代理顾问升级 + 三级 Subagent 选模引导 | [README](./dsh-orchestrator/README.md) |
+| `dsh-orchestrator` | `@zhuyeqi/dsh-orchestrator` | `0.4.0` | 多模型编排：原生 `/plan` 联动 Strong/Executor 切模 + 三通道强模型顾问协作（`ask_advisor` 同步咨询 + 原生 Subagent） + 三级 Subagent 选模引导 | [README](./dsh-orchestrator/README.md) |
 | `dsh-key-guard` | `@zhuyeqi/dsh-key-guard` | `0.6.0` | 密钥安全守卫：出站自动脱敏、入站本地还原，真实 Key 不出本机 | [README](./dsh-key-guard/README.md) |
 | `dsh-llm-mmsp` | `@zhuyeqi/dsh-llm-mmsp` | `0.2.0` | 原生 MMSP LLM 适配器：直连 MMSP 服务端，无需本地桥接代理 | [README](./dsh-llm-mmsp/README.md) |
 | `dsh-quote-cn` | `@zhuyeqi/dsh-quote-cn` | `0.3.0` | A 股行情：设置页自选/指数/分时/K 线 + 模型行情工具 | [README](./dsh-quote-cn/README.md) |
@@ -55,7 +55,7 @@ dsh plugin --profile web remove @zhuyeqi/<插件目录名>
 多模型编排插件：以 DSH 原生 `/plan` 为唯一真实来源，实现 **`/plan` 内 Strong、`/plan` 外 Executor** 的确定性切模，并让执行期的 Executor 在真正卡住时派发强模型原生 Subagent 求助，在不牺牲决策质量的前提下尽可能节省高价模型 token。
 
 - **确定性 `/plan` 联动**：进入 `/plan` 切 Strong 深度规划，批准或退出后确定性停在 Executor；以宿主已提交的 `plan/mode` 为准，回合中排队的切换不会留下错误状态。
-- **强模型顾问升级（Amp Oracle 路线）**：不注册自定义求助工具，全部走原生 `subagent`；仅在执行期、Strong 与 Executor 不同、且会话白名单放行该路由时注入克制提示词，连续 2 次非人为工具报错时追加一次 `<system-reminder>` 提醒。
+- **三通道强模型顾问协作（`ask_advisor` + 原生 Subagent）**：明确问题走缓存无损、带转录的 `ask_advisor` 同步强模型咨询（会话内单调准入不击穿 Prompt Cache），复杂多文件调研走原生 `subagent`；支持连续报错/改测振荡提醒、角色 Token 分账与单会话软预算上限。
 - **三级 Subagent 选模引导**：向主模型提供 Explorer / Executor / Strong 三档精确路由（含对齐后的思考档位），由模型按子任务自主选择；严格按会话级 `subagent/model-selection-policy` 白名单过滤，无策略时不注入任何跨模型引导。
 - **可观测与热更新**：输入框工具行的紧凑胶囊实时展示阶段与顾问开关（生效模型经 tooltip 查看），支持一键切换原生 `/plan` 与会话锁模；设置页全字段免重启热更新，并提示当前会话是否已记录白名单。
 

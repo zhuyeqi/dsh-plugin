@@ -15,6 +15,7 @@ import { createOrchestratorState, resolveEffectiveRules } from './state.js';
 import { createStatePersistence, resolveDefaultStatePath } from './persistence.js';
 import { createRouter, findSessionEvent } from './router.js';
 import { createAdviseController, isToolResultError } from './advise.js';
+import { createConsultTool } from './consult.js';
 import { mountOrchestratorRoutes } from './routes.js';
 
 export { isToolResultError };
@@ -55,6 +56,12 @@ export const Config = z.object({
     .description('optional soft cap on advisor subagent dispatches per session; 0 disables (单会话顾问调用次数软上限，0 为不限)'),
   advisorBudgetTokens: z.number().default(0).volatile()
     .description('optional soft token budget for advisor subagents per session; 0 disables (单会话顾问 Token 软上限，0 为不限)'),
+  advisorConsultTool: z.boolean().default(true).volatile()
+    .description('register synchronous ask_advisor tool for well-defined questions without subagent round-trip (注册同步顾问咨询工具 ask_advisor)'),
+  advisorConsultMaxTokens: z.number().default(4096).volatile()
+    .description('max output tokens for synchronous ask_advisor replies (同步咨询输出 Token 上限)'),
+  advisorConsultContextTokens: z.number().default(60000).volatile()
+    .description('max estimated transcript tokens forwarded to ask_advisor before truncating older turns (同步咨询上下文截断阈值)'),
 });
 
 function liveRead(field, fallback) {
@@ -87,6 +94,9 @@ function readRawRules(config) {
     periodicReviewSteps: liveRead(config?.periodicReviewSteps, 0),
     advisorMaxCallsPerSession: liveRead(config?.advisorMaxCallsPerSession, 0),
     advisorBudgetTokens: liveRead(config?.advisorBudgetTokens, 0),
+    advisorConsultTool: liveRead(config?.advisorConsultTool, true),
+    advisorConsultMaxTokens: liveRead(config?.advisorConsultMaxTokens, 4096),
+    advisorConsultContextTokens: liveRead(config?.advisorConsultContextTokens, 60000),
   };
 }
 
@@ -215,11 +225,15 @@ export function apply(ctx, config) {
     return routes === null ? undefined : routes;
   }
 
+  let consultToolRegistered = false;
+
   const advise = createAdviseController({
     state,
     getRules,
     getTools: () => ctx.get('tools'),
     getSubagents: () => ctx.get('subagents'),
+    getLlm: () => ctx.get('llm'),
+    isConsultToolRegistered: () => consultToolRegistered,
     getSubagentAllowedRoutes: readSessionSubagentRoutes,
     hasModelInfo: router.hasModelInfoSync,
     resolveConcreteEffort: router.resolveConcreteEffort,
@@ -292,6 +306,36 @@ export function apply(ctx, config) {
       (exec, result, next) => advise.onPostExecute(exec, result, next),
       { global: true },
     );
+  });
+
+  ctx.inject(['tools', 'llm'], (toolLlmCtx) => {
+    if (typeof toolLlmCtx?.tools?.register !== 'function') return;
+    const consultTool = createConsultTool({
+      getLlm: () => ctx.get('llm'),
+      advise,
+      state,
+      getRules,
+      getModelContextWindow: router.getModelContextWindowSync,
+      logger: ctx.logger,
+    });
+    toolLlmCtx.effect(() => {
+      try {
+        const unregister = toolLlmCtx.tools.register(consultTool, {
+          when: ({ agent }) => advise.shouldAdmitConsultTool(agent),
+        });
+        consultToolRegistered = true;
+        return () => {
+          consultToolRegistered = false;
+          if (typeof unregister === 'function') unregister();
+        };
+      } catch (error) {
+        consultToolRegistered = false;
+        ctx.logger.warn(
+          `orchestrator: failed to register ask_advisor tool: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return () => {};
+      }
+    }, 'orchestrator: ask_advisor tool');
   });
 
   ctx.on('settings/document-updated', (ns) => {
@@ -565,6 +609,7 @@ export function apply(ctx, config) {
     (payload) => {
       if (payload?.agent?.id) {
         sessionSubagentRoutes.delete(payload.agent.id);
+        advise.clearSessionState(payload.agent.id);
         state.disposeSession(payload.agent.id);
       }
     },

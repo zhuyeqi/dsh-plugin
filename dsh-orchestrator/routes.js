@@ -19,17 +19,29 @@ function parseUrl(req) {
 
 function readJsonBody(req, maxBytes = 65_536) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const chunks = [];
     let size = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', (chunk) => {
-      size += chunk.length;
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      size += buf.length;
       if (size > maxBytes) {
-        reject(new Error('request body too large'));
+        fail(new Error('request body too large'));
+        if (typeof req.destroy === 'function') req.destroy();
         return;
       }
-      raw += chunk.toString('utf8');
+      chunks.push(buf);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const raw = chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : '';
       if (!raw.trim()) {
         resolve({});
         return;
@@ -40,7 +52,7 @@ function readJsonBody(req, maxBytes = 65_536) {
         reject(err);
       }
     });
-    req.on('error', reject);
+    req.on('error', fail);
   });
 }
 

@@ -53,6 +53,9 @@ export function resolveEffectiveRules(rawRules = {}) {
     periodicReviewSteps: posInt(rawRules.periodicReviewSteps, 0, 0, 100),
     advisorMaxCallsPerSession: posInt(rawRules.advisorMaxCallsPerSession, 0, 0, 100),
     advisorBudgetTokens: posInt(rawRules.advisorBudgetTokens, 0, 0, 10_000_000),
+    advisorConsultTool: rawRules.advisorConsultTool !== false,
+    advisorConsultMaxTokens: posInt(rawRules.advisorConsultMaxTokens, 4096, 200, 16_000),
+    advisorConsultContextTokens: posInt(rawRules.advisorConsultContextTokens, 60_000, 4_000, 200_000),
   };
 }
 

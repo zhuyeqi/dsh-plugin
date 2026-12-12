@@ -28,6 +28,7 @@ window.__ModuleLoader__.load({
         dockAdviseOn: '● 顾问',
         dockAdviseOff: '○ 顾问',
         dockAdviseUnavailable: '○ 顾问(无subagent)',
+        dockAdviseInactive: '○ 顾问(待就绪)',
         dockAdviseBudgetCap: '○ 顾问(已达上限)',
         dockAdviseTitle: '点击切换当前会话的强模型子代理顾问协作',
         dockAdvisePlanStandbyTitle: '计划模式已使用强模型，顾问待命中；进入执行期后生效（点击可切换）',
@@ -56,8 +57,14 @@ window.__ModuleLoader__.load({
         cardCoreTitle: '核心开关与 Subagent 路由',
         enabled: '启用智能编排',
         enabledDesc: '联动原生 /plan、执行期自动切 Executor、强模型子代理顾问协作与 3 级 Subagent 自动选模。',
-        adviseEnabled: '启用顾问协作（Strong Subagent）',
-        adviseEnabledDesc: '执行期遇到卡点、高风险权衡或连续报错时，引导 Executor 派发强模型原生 Subagent 独立排查；/plan 阶段自动隐藏。',
+        adviseEnabled: '启用顾问协作（同步咨询 + Subagent）',
+        adviseEnabledDesc: '执行期遇到卡点、高风险权衡或连续报错时，明确问题走 ask_advisor 同步咨询，需要调研/长输出走强模型原生 Subagent；/plan 阶段自动隐藏。',
+        advisorConsultTool: '注册同步咨询工具（ask_advisor）',
+        advisorConsultToolDesc: '为明确问题提供同步、带上下文、无工具的强模型短答，避免派发完整 Subagent 的异步往返开销。',
+        advisorConsultMaxTokensLabel: '同步咨询输出上限（Tokens）',
+        advisorConsultMaxTokensHint: '单次 ask_advisor 回答的最大输出 Token（含思考链预算，200–16000，默认 4096）。',
+        advisorConsultContextTokensLabel: '同步咨询上下文阈值（Tokens）',
+        advisorConsultContextTokensHint: '转录超过该估算 Token 时自动截断早期工具输出（4000–200000，默认 60000）。',
         routeSubagents: '引导模型自主选择 Subagent 档位（三级路由）',
         routeSubagentsDesc: '通过系统提示词向主模型提供 Explorer / Executor / Strong 三档路由表，由模型按子任务自主选模（需在 DSH 开启子代理选模白名单）。',
         routeSubagentsAllowlistHint: '提示：当前会话未记录子代理选模授权，主模型暂时无法在 subagent 工具中跨模型切换；在 DSH「子代理模型选择」放行后新开会话即可生效。',
@@ -131,6 +138,7 @@ window.__ModuleLoader__.load({
         reasonRestoreBaseline: '已恢复会话原模型',
         reasonAdviseOn: '会话顾问协作已开启',
         reasonAdviseOff: '会话顾问协作已关闭',
+        reasonConsultAdvisor: '同步咨询 Strong 顾问 (ask_advisor)',
         reasonSubExplorer: 'Subagent 选用 Explorer',
         reasonSubExecutor: 'Subagent 选用 Executor',
         reasonSubAdvisor: 'Subagent 选用 Strong 强模型',
@@ -150,6 +158,7 @@ window.__ModuleLoader__.load({
         dockAdviseOn: '● Advise',
         dockAdviseOff: '○ Advise',
         dockAdviseUnavailable: '○ Advise (no subagent)',
+        dockAdviseInactive: '○ Advise (standby)',
         dockAdviseBudgetCap: '○ Advise (cap)',
         dockAdviseTitle: 'Click to toggle Strong subagent advisor escalation for this session',
         dockAdvisePlanStandbyTitle: 'Advisor is on standby during /plan (already using Strong model); activates in execution phase (click to toggle)',
@@ -178,8 +187,14 @@ window.__ModuleLoader__.load({
         cardCoreTitle: 'Core Controls & Subagent Routing',
         enabled: 'Enable Model Orchestrator',
         enabledDesc: 'Coordinates native /plan, Executor switching, Strong subagent advisor escalation, and 3-tier subagent routing.',
-        adviseEnabled: 'Enable Advisor Escalation (Strong Subagent)',
-        adviseEnabledDesc: 'Guides Executor to dispatch a Strong native subagent when blocked or hitting consecutive errors; automatically hidden inside /plan.',
+        adviseEnabled: 'Enable Advisor Escalation (Consult + Subagent)',
+        adviseEnabledDesc: 'Guides Executor to use synchronous ask_advisor for well-defined questions and Strong native subagent for research/long output; automatically hidden inside /plan.',
+        advisorConsultTool: 'Register synchronous consult tool (ask_advisor)',
+        advisorConsultToolDesc: 'Provides a synchronous, context-aware, tool-less Strong advisor pass for precise questions without subagent round-trip overhead.',
+        advisorConsultMaxTokensLabel: 'Consult max output tokens',
+        advisorConsultMaxTokensHint: 'Max output tokens for a single ask_advisor reply including reasoning budget (200–16000, default 4096).',
+        advisorConsultContextTokensLabel: 'Consult context budget (tokens)',
+        advisorConsultContextTokensHint: 'Estimated transcript token budget before truncating older tool outputs (4000–200000, default 60000).',
         routeSubagents: 'Guide model to select subagent tier (3-tier)',
         routeSubagentsDesc: 'Injects Explorer / Executor / Strong routing guidance into the system prompt so the model picks the right tier per subtask (requires DSH subagent model selection allowlist).',
         routeSubagentsAllowlistHint: 'Note: this session recorded no subagent model-selection policy, so cross-model subagent picks are blocked by the Host. Allow routes in DSH and start a new session.',
@@ -253,6 +268,7 @@ window.__ModuleLoader__.load({
         reasonRestoreBaseline: 'Restored session baseline model',
         reasonAdviseOn: 'Session advisor enabled',
         reasonAdviseOff: 'Session advisor disabled',
+        reasonConsultAdvisor: 'Consulted Strong advisor (ask_advisor)',
         reasonSubExplorer: 'Subagent chose Explorer',
         reasonSubExecutor: 'Subagent chose Executor',
         reasonSubAdvisor: 'Subagent chose Strong',
@@ -282,6 +298,7 @@ window.__ModuleLoader__.load({
       'restore-baseline': 'reasonRestoreBaseline',
       'advise:on': 'reasonAdviseOn',
       'advise:off': 'reasonAdviseOff',
+      'consult:ask_advisor': 'reasonConsultAdvisor',
       'turn:execute': 'reasonTurnExec',
       'created:execute': 'reasonCreatedExec',
       'subagent:explorer': 'reasonSubExplorer',
@@ -564,6 +581,7 @@ window.__ModuleLoader__.load({
 .orch-input,.orch-select{box-sizing:border-box;width:100%;height:32px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l4,rgba(128,128,128,.34));border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-bg-layer-1,transparent);color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:13px;line-height:20px}
 .orch-input:focus,.orch-select:focus{outline:none;border-color:var(--dsw-alias-state-business-primary,var(--dsw-alias-brand-primary,#0284c7));box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-business-primary,#0284c7) 18%,transparent)}
 .orch-input::placeholder{color:var(--dsw-alias-label-dimmed,var(--dsw-alias-label-tertiary,inherit))}
+.orch-input-invalid,.orch-input-invalid:focus{border-color:var(--dsw-alias-state-error-primary,#dc2626);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 18%,transparent)}
 
 .orch-disclosure-btn{box-sizing:border-box;appearance:none;width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.22));border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-bg-module-platform,transparent);color:var(--dsw-alias-label-primary,inherit);font:inherit;cursor:pointer;text-align:left;transition:background 120ms ease}
 .orch-disclosure-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.05))}
@@ -629,7 +647,7 @@ window.__ModuleLoader__.load({
       return parts.join(' · ');
     }
 
-    // ---- Field specs (15 lean fields) --------------------------------------
+    // ---- Field specs (18 fields) -------------------------------------------
 
     function boolSpec(field, fallback) {
       return {
@@ -681,6 +699,9 @@ window.__ModuleLoader__.load({
       intSpec('periodicReviewSteps', 0, 0, 100),
       intSpec('advisorMaxCallsPerSession', 0, 0, 100),
       intSpec('advisorBudgetTokens', 0, 0, 10_000_000),
+      boolSpec('advisorConsultTool', true),
+      intSpec('advisorConsultMaxTokens', 4096, 200, 16_000),
+      intSpec('advisorConsultContextTokens', 60_000, 4_000, 200_000),
     ];
 
     // ---- Self-contained ConfigForm model -----------------------------------
@@ -1078,12 +1099,16 @@ window.__ModuleLoader__.load({
             : adviseOn && isPlanActive
               ? t('dockAdvisePlanStandbyTitle')
               : t('dockAdviseTitle');
+      const isNonSubagentStandbyReason = advisorReason === 'executor_unset'
+        || advisorReason === 'same_as_executor'
+        || advisorReason === 'no_strong_target'
+        || advisorReason === 'session_unavailable';
       const adviseLabel = !adviseOn
         ? t('dockAdviseOff')
         : adviseBudgetCap
           ? t('dockAdviseBudgetCap')
           : adviseUnavailable
-            ? t('dockAdviseUnavailable')
+            ? t(isNonSubagentStandbyReason ? 'dockAdviseInactive' : 'dockAdviseUnavailable')
             : t('dockAdviseOn');
 
       const planTitle = baseTargetTooltip ? `${t('dockPlanTitle')} (${baseTargetTooltip})` : t('dockPlanTitle');
@@ -1218,7 +1243,8 @@ window.__ModuleLoader__.load({
         h('input', {
           key: 'in',
           type: 'text',
-          className: 'orch-input',
+          className: formState[field]?.invalid ? 'orch-input orch-input-invalid' : 'orch-input',
+          'aria-invalid': formState[field]?.invalid ? 'true' : undefined,
           value: formState[field]?.text ?? '',
           placeholder,
           disabled,
@@ -1434,6 +1460,8 @@ window.__ModuleLoader__.load({
               switchRow('enabled', 'enabled', 'enabledDesc'),
               h('div', { key: 'd0', className: 'orch-divider' }),
               switchRow('adviseEnabled', 'adviseEnabled', 'adviseEnabledDesc'),
+              h('div', { key: 'd0b', className: 'orch-divider' }),
+              switchRow('advisorConsultTool', 'advisorConsultTool', 'advisorConsultToolDesc'),
               h('div', { key: 'd1', className: 'orch-divider' }),
               switchRow('routeSubagents', 'routeSubagents', 'routeSubagentsDesc'),
               statusSnap?.subagentModelSelectionEnabled === false && formState.routeSubagents?.text === 'true'
@@ -1448,6 +1476,8 @@ window.__ModuleLoader__.load({
                 textInput('periodicReviewSteps', 'periodicReviewStepsLabel', '0', 'periodicReviewStepsHint'),
                 textInput('advisorMaxCallsPerSession', 'advisorMaxCallsLabel', '0', 'advisorMaxCallsHint'),
                 textInput('advisorBudgetTokens', 'advisorBudgetTokensLabel', '0', 'advisorBudgetTokensHint'),
+                textInput('advisorConsultMaxTokens', 'advisorConsultMaxTokensLabel', '4096', 'advisorConsultMaxTokensHint'),
+                textInput('advisorConsultContextTokens', 'advisorConsultContextTokensLabel', '60000', 'advisorConsultContextTokensHint'),
               ]),
             ]),
           ],

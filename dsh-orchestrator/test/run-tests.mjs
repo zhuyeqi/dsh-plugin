@@ -23,6 +23,12 @@ import {
   isHumanDecisionResult,
   isToolResultError,
 } from '../advise.js';
+import {
+  ADVISOR_SYSTEM_PROMPT,
+  CONSULT_TOOL_NAME,
+  buildConsultTranscript,
+  createConsultTool,
+} from '../consult.js';
 import { mountOrchestratorRoutes } from '../routes.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -161,8 +167,8 @@ async function runTests() {
     console.log(`ok ${passed} - ${name}`);
   }
 
-  // 1. 15-field resolveEffectiveRules (migrates legacy defaultMode & ignores deleted fields) + coerceReasoningEffort
-  await test('15-field resolveEffectiveRules & coerceReasoningEffort', () => {
+  // 1. 18-field resolveEffectiveRules (migrates legacy defaultMode & ignores deleted fields) + coerceReasoningEffort
+  await test('18-field resolveEffectiveRules & coerceReasoningEffort', () => {
     const rules = resolveEffectiveRules({
       // legacy deleted fields should be safely ignored
       circuitBreaker: true,
@@ -176,7 +182,7 @@ async function runTests() {
       executorProvider: 'zai-coding-cn',
       executorModel: 'glm-5.4',
     });
-    assert.equal(Object.keys(rules).length, 15);
+    assert.equal(Object.keys(rules).length, 18);
     assert.equal(rules.enabled, true);
     assert.equal(rules.adviseEnabled, true);
     assert.equal(rules.executorReasoningEffort, 'auto-low');
@@ -185,6 +191,9 @@ async function runTests() {
     assert.equal(rules.periodicReviewSteps, 0);
     assert.equal(rules.advisorMaxCallsPerSession, 0);
     assert.equal(rules.advisorBudgetTokens, 0);
+    assert.equal(rules.advisorConsultTool, true);
+    assert.equal(rules.advisorConsultMaxTokens, 4096);
+    assert.equal(rules.advisorConsultContextTokens, 60_000);
     assert.equal('overrideExplicitSubagentModel' in rules, false);
 
     // Legacy defaultMode migration when adviseEnabled is unset
@@ -1110,7 +1119,8 @@ async function runTests() {
       };
 
       apply(mockCtx, cfg);
-      assert.equal(registeredTools.length, 0, 'no custom advise tool should be registered');
+      assert.equal(registeredTools.length, 1, 'ask_advisor consult tool is registered when tools.register is present');
+      assert.equal(registeredTools[0].name, CONSULT_TOOL_NAME);
       assert.equal(registeredSections.length, 1);
       assert.equal(registeredSections[0].name, 'orchestrator:advise-guidance');
 
@@ -3228,6 +3238,593 @@ async function runTests() {
       const prompt2 = ctrl.renderSection(agent);
       assert.equal(prompt2, prompt1, 'M5: budget-exhausted prompt text is stable across count changes');
     }
+  });
+
+  // 22. Synchronous ask_advisor consult tool, 3-channel routing, transcript truncation, gating & degradation
+  await test('Synchronous ask_advisor tool, 3-channel routing, truncation, gating & degradation', async () => {
+    const { apply } = await import('../index.js');
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orch-consult-'));
+    const prevEnv = process.env.DSH_ORCHESTRATOR_STATE_FILE;
+    process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpDir, 'state.json');
+    try {
+      const contexts = [];
+      const registeredTools = new Map();
+      const eventHandlers = new Map();
+      const postExecuteHandlers = [];
+      const llmCalls = [];
+      let nextStreamBehavior = 'ok';
+
+      const llmService = {
+        resolveModelInfo: async () => ({
+          reasoning: { defaultEffort: 'low', efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }] },
+        }),
+        stream(opts) {
+          llmCalls.push(opts);
+          if (nextStreamBehavior === 'throw') {
+            return (async function* () {
+              throw new Error('upstream 503');
+            }());
+          }
+          return (async function* () {
+            yield { type: 'text-delta', text: '1. Root cause is X.\n' };
+            yield { type: 'text-delta', text: '2. Verify with npm test.\n3. Proceed with option A.' };
+            yield {
+              type: 'usage',
+              usage: { inputTokens: 1200, outputTokens: 80, cacheReadTokens: 400, totalTokens: 1680 },
+            };
+            yield { type: 'finish' };
+          }());
+        },
+      };
+
+      const agent = {
+        id: 'sess-consult',
+        session: {
+          id: 'sess-consult',
+          header: { agentPreset: 'standard' },
+          ownEvents: () => [{
+            type: 'subagent/model-selection-policy',
+            data: { allowedModels: [{ provider: 'strong', model: 'm4' }, { provider: 'fast', model: 'flash' }] },
+          }],
+          deriveMessages: () => [
+            { role: 'user', content: 'Refactor auth middleware without breaking existing tokens.' },
+            {
+              role: 'assistant',
+              content: [
+                { type: 'text', text: 'Checking middleware.' },
+                { type: 'tool_use', name: 'read_file', input: { path: 'src/auth.js' } },
+              ],
+            },
+            {
+              role: 'user',
+              content: [{ type: 'tool_result', name: 'read_file', content: 'export function verify() { return true; }' }],
+            },
+          ],
+        },
+        options: { provider: 'strong', model: 'm4', agentPreset: 'standard' },
+        model: {
+          _cur: { provider: 'strong', model: 'm4' },
+          current() { return this._cur; },
+          select(next) { this._cur = { ...next }; },
+        },
+      };
+
+      const toolsService = {
+        register(def, options = {}) {
+          registeredTools.set(def.name, { def, when: options.when });
+          return () => registeredTools.delete(def.name);
+        },
+        get(name) {
+          if (name === 'subagent') {
+            return { parameters: { properties: { provider: { type: 'string' }, model: { type: 'string' } } } };
+          }
+          const entry = registeredTools.get(name);
+          if (!entry) return undefined;
+          if (typeof entry.when === 'function' && !entry.when({ agent })) return undefined;
+          return entry.def;
+        },
+      };
+
+      let nativePlanActive = false;
+      const services = {
+        tools: toolsService,
+        llm: llmService,
+        systemPrompt: {
+          context: (desc) => { contexts.push(desc); return () => {}; },
+        },
+        agents: { get: (id) => (id === 'sess-consult' ? agent : undefined), list: () => [agent] },
+        planMode: { get: () => ({ active: nativePlanActive }) },
+      };
+
+      const hostCtx = {
+        logger: { info() {}, warn() {}, debug() {} },
+        get: (k) => services[k],
+        inject(deps, cb) {
+          if (deps.every((d) => services[d])) cb({ ...hostCtx, ...services });
+        },
+        effect(fn) { return fn(); },
+        on(ev, fn) {
+          if (ev === 'tools/post-execute') {
+            postExecuteHandlers.push(fn);
+          } else {
+            const list = eventHandlers.get(ev) || [];
+            list.push(fn);
+            eventHandlers.set(ev, list);
+          }
+          return () => {};
+        },
+      };
+
+      let maxCalls = 0;
+      const cfg = {
+        enabled: true,
+        adviseEnabled: true,
+        plannerProvider: 'strong',
+        plannerModel: 'm4',
+        executorProvider: 'fast',
+        executorModel: 'flash',
+        routeSubagents: true,
+        periodicReviewSteps: 0,
+        advisorMaxCallsPerSession: { get: () => maxCalls },
+        advisorBudgetTokens: 0,
+        advisorConsultTool: true,
+        advisorConsultMaxTokens: 1200,
+        advisorConsultContextTokens: 60_000,
+      };
+
+      apply(hostCtx, cfg);
+      assert.ok(registeredTools.has(CONSULT_TOOL_NAME), 'registers ask_advisor tool on ctx.tools');
+      for (const fn of eventHandlers.get('agent/created') || []) await fn({ agent });
+
+      // 1) Prompt shows 3-channel routing matrix when ask_advisor is available
+      const prompt = contexts[0].text({ agent });
+      assert.match(prompt, /Synchronous Consultation via `ask_advisor`/, 'prompt advertises ask_advisor channel 1');
+      assert.match(prompt, /Asynchronous Subagent via `subagent`/, 'prompt advertises subagent channel 2');
+      assert.match(prompt, /beyond ~3 files/, 'prompt states clear split criteria');
+
+      // 2) Execute ask_advisor synchronously -> calls llm.stream with Strong + stable system prompt + records usage
+      const consultEntry = registeredTools.get(CONSULT_TOOL_NAME);
+      assert.equal(consultEntry.when({ agent }), true, 'when predicate allows ask_advisor in execute phase');
+      const res = await consultEntry.def.execute(
+        { question: 'Should we keep JWT v1 fallback or drop it?' },
+        { agent },
+      );
+      assert.equal(res.ok, true);
+      assert.match(res.advice, /Root cause is X/);
+      assert.equal(res.model, 'strong/m4');
+      assert.equal(llmCalls.length, 1);
+      assert.equal(llmCalls[0].provider, 'strong');
+      assert.equal(llmCalls[0].model, 'm4');
+      assert.equal(llmCalls[0].reasoningEffort, 'high');
+      assert.equal(llmCalls[0].system, ADVISOR_SYSTEM_PROMPT);
+      assert.equal(llmCalls[0].maxTokens, 1200);
+      assert.match(llmCalls[0].messages[0].content[0].text, /Refactor auth middleware/);
+      assert.match(llmCalls[0].messages[0].content[0].text, /Should we keep JWT v1 fallback/);
+      const rendered = consultEntry.def.output.render({}, res);
+      assert.equal(rendered[0].type, 'text');
+      assert.match(rendered[0].text, /Root cause is X/);
+
+      // 3) Budget cap preserves sticky when() (protecting Prompt Cache) while execute() & prompt snapshot gate it
+      assert.equal(llmCalls[0].sessionId, undefined, 'omits main sessionId on synthetic one-shot advisor call');
+      maxCalls = 1;
+      assert.equal(consultEntry.when({ agent }), true, 'sticky when() keeps tool declaration stable after mid-session budget cap');
+      assert.match(contexts[0].text({ agent }), /Session advisor budget reached/, 'runtime-context prompt switches to budget-exhausted notice');
+      const cappedRes = await consultEntry.def.execute({ question: 'Another question' }, { agent });
+      assert.equal(cappedRes.ok, false);
+      assert.equal(cappedRes.error, 'budget_exhausted');
+      assert.match(consultEntry.def.output.render({}, cappedRes)[0].text, /Advisor skipped \(budget_exhausted\)/);
+      assert.equal(llmCalls.length, 1, 'budget cap prevents llm.stream call');
+      maxCalls = 0;
+
+      // 4) Consecutive tool errors nudge recommends ask_advisor when available
+      const runPost = (name, isError) => postExecuteHandlers[0](
+        { name, agent },
+        isError ? { isError: true, error: new Error('boom') } : { isError: false },
+        async () => ({ kind: 'accept', additionalContexts: [] }),
+      );
+      await runPost('edit_file', true);
+      const nudged = await runPost('edit_file', true);
+      assert.equal(nudged.additionalContexts.length, 1);
+      assert.match(nudged.additionalContexts[0].content[0].text, /call `ask_advisor`/, 'error nudge prefers ask_advisor');
+
+      // Successful ask_advisor resets error window via onPostExecute
+      await postExecuteHandlers[0](
+        { name: CONSULT_TOOL_NAME, agent },
+        { isError: false, value: { ok: true, advice: 'ok' } },
+        async () => ({ kind: 'accept', additionalContexts: [] }),
+      );
+
+      // 5) Stream failure degrades gracefully & suppresses further nudges this turn
+      nextStreamBehavior = 'throw';
+      const failedRes = await consultEntry.def.execute({ question: 'Will this fail?' }, { agent });
+      assert.equal(failedRes.ok, false);
+      assert.match(failedRes.error, /upstream 503/);
+      const failRendered = consultEntry.def.output.render({}, failedRes);
+      assert.match(failRendered[0].text, /Advisor unavailable: upstream 503/);
+      await runPost('edit_file', true);
+      const afterFail = await runPost('edit_file', true);
+      assert.equal(afterFail.additionalContexts.length, 0, 'no further nudges after advisor failure in same turn');
+
+      // 6) Transcript truncation preserves goal + recent turn and truncates old tool payloads
+      const hugeAgent = {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', content: 'ORIGINAL_GOAL_MARKER' },
+            { role: 'user', content: [{ type: 'tool_result', name: 'read_file', content: 'A'.repeat(20_000) }] },
+            { role: 'user', content: [{ type: 'tool_result', name: 'read_file', content: 'B'.repeat(20_000) }] },
+            { role: 'user', content: 'LATEST_ERROR_MARKER' },
+          ],
+        },
+      };
+      const truncated = buildConsultTranscript(hugeAgent, { maxTokens: 1500 });
+      assert.match(truncated, /ORIGINAL_GOAL_MARKER/, 'preserves initial user goal');
+      assert.match(truncated, /LATEST_ERROR_MARKER/, 'preserves latest turn');
+      assert.match(truncated, /\[truncated\]/, 'marks truncated tool payloads');
+      assert.ok(truncated.length < 10_000, 'bounded transcript length');
+
+      // 7) Consult-only mode works even when Strong is NOT in subagent allowlist
+      const stOnly = createOrchestratorState();
+      const sOnly = stOnly.getOrCreateSession('consult-only', { agentPreset: 'standard' });
+      sOnly.phase = 'execute';
+      stOnly.setBaselineTarget('consult-only', { provider: 'strong', model: 'm4' });
+      const onlyRules = resolveEffectiveRules({
+        enabled: true,
+        adviseEnabled: true,
+        plannerProvider: 'strong',
+        plannerModel: 'm4',
+        executorProvider: 'fast',
+        executorModel: 'flash',
+        advisorConsultTool: true,
+      });
+      const onlyCtrl = createAdviseController({
+        state: stOnly,
+        getRules: () => onlyRules,
+        getTools: () => ({ get: (n) => (n === CONSULT_TOOL_NAME ? { name: CONSULT_TOOL_NAME } : undefined) }),
+        getLlm: () => llmService,
+        isConsultToolRegistered: () => true,
+        getSubagentAllowedRoutes: () => [{ provider: 'fast', model: 'flash' }],
+      });
+      const onlyAgent = {
+        id: 'consult-only',
+        session: { header: { agentPreset: 'standard' } },
+        model: { current: () => ({ provider: 'fast', model: 'flash' }) },
+      };
+      assert.equal(onlyCtrl.getAdvisorAvailability(onlyAgent).available, true);
+      const onlyPrompt = onlyCtrl.renderSection(onlyAgent);
+      assert.match(onlyPrompt, /Synchronous Consultation via `ask_advisor`/);
+      assert.doesNotMatch(onlyPrompt, /Asynchronous Subagent via/);
+
+      // 8) Plan phase gates out ask_advisor
+      stOnly.enterNativePlan('consult-only', 'test');
+      assert.equal(onlyCtrl.getConsultAvailability(onlyAgent).available, false);
+      assert.equal(onlyCtrl.getConsultAvailability(onlyAgent).reason, 'plan_phase');
+      // Direct createConsultTool validation for empty question
+      const standalone = createConsultTool({
+        getLlm: () => llmService,
+        advise: onlyCtrl,
+        state: stOnly,
+        getRules: () => onlyRules,
+      });
+      const emptyQ = await standalone.execute({ question: '   ' }, { agent: onlyAgent });
+      assert.equal(emptyQ.ok, false);
+    } finally {
+      if (prevEnv === undefined) delete process.env.DSH_ORCHESTRATOR_STATE_FILE;
+      else process.env.DSH_ORCHESTRATOR_STATE_FILE = prevEnv;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // 23. Review audit regressions: LlmRuntime finish chunks, real SessionStore transcript, sticky cache admission, fallback-planner guard, PTC dedup & UTF-8 body
+  await test('Review audit regressions: LlmRuntime finish protocol, real SessionStore transcript, sticky admission, fallback guard & PTC dedup', async () => {
+    const { collectLlmStream } = await import('../consult.js');
+    const { Context } = await import('@deepseek-ai/cordis');
+    const { default: SessionStore } = await import('@deepseek-ai/dsh-session');
+
+    // A) P0-1: collectLlmStream handles real @deepseek-ai/dsh-llm finish chunks (error, mid-stream error, aborted, max-tokens)
+    await assert.rejects(
+      () => collectLlmStream((async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AUTH', message: 'Invalid API key' } } };
+      }())),
+      /\[AUTH\] Invalid API key/,
+      'surfaces terminal finish error code and message',
+    );
+
+    await assert.rejects(
+      () => collectLlmStream((async function* () {
+        yield { type: 'text-delta', index: 0, text: '1. Partial truncated answer before network reset' };
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'NETWORK', message: 'connection reset' } } };
+      }())),
+      /\[NETWORK\] connection reset/,
+      'never returns partial text as valid advice when stream finishes with error',
+    );
+
+    await assert.rejects(
+      () => collectLlmStream((async function* () {
+        yield { type: 'text-delta', index: 0, text: 'partial' };
+        yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'user cancelled' } } };
+      }())),
+      (err) => err.name === 'AbortError' && err.code === 'ABORTED',
+      'propagates AbortError on terminal aborted finish chunk',
+    );
+
+    // Reasoning-exhausted max-tokens does not permanently poison session advisor availability
+    const stExhaust = createOrchestratorState();
+    const sEx = stExhaust.getOrCreateSession('sess-exhaust', { agentPreset: 'standard' });
+    sEx.phase = 'execute';
+    stExhaust.setBaselineTarget('sess-exhaust', { provider: 'strong', model: 'r1' });
+    const exRules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      plannerProvider: 'strong',
+      plannerModel: 'r1',
+      executorProvider: 'fast',
+      executorModel: 'flash',
+      advisorConsultMaxTokens: 600,
+    });
+    const exLlm = {
+      stream: () => (async function* () {
+        yield { type: 'block-start', index: 0, blockType: 'reasoning' };
+        yield { type: 'reasoning-delta', index: 0, text: 'deep chain of thought...' };
+        yield { type: 'usage', usage: { inputTokens: 500, outputTokens: 600, reasoningTokens: 600, totalTokens: 1100 } };
+        yield { type: 'finish', reason: { kind: 'max-tokens' } };
+      }()),
+    };
+    const exAdvise = createAdviseController({
+      state: stExhaust,
+      getRules: () => exRules,
+      getLlm: () => exLlm,
+      isConsultToolRegistered: () => true,
+    });
+    const exTool = createConsultTool({
+      getLlm: () => exLlm,
+      advise: exAdvise,
+      state: stExhaust,
+      getRules: () => exRules,
+    });
+    const exAgent = { id: 'sess-exhaust', session: { header: { agentPreset: 'standard' }, deriveMessages: () => [{ role: 'user', content: 'Help' }] } };
+    const exRes = await exTool.execute({ question: 'Why?' }, { agent: exAgent });
+    assert.equal(exRes.ok, false);
+    assert.match(exRes.error, /max_tokens_exhausted/);
+    assert.equal(stExhaust.getSession('sess-exhaust').advisorUnavailableThisTurn, false, 'does not trip permanent unavailable latch on reasoning budget exhaustion');
+    assert.equal(stExhaust.getSession('sess-exhaust').roleUsage.advisor.totalTokens, 1100, 'still accounts consumed reasoning tokens');
+
+    // B) P0-2: buildConsultTranscript against REAL @deepseek-ai/dsh-session SessionStore
+    const realCtx = new Context();
+    realCtx.plugin(SessionStore);
+    await new Promise((r) => setTimeout(r, 20));
+    const realSession = realCtx.sessions.create('sess-real-transcript', { origin: 'user', agentPreset: 'standard' });
+    realSession.append('turn/start', { turn: 1 });
+    realSession.append('step/start', { turn: 1, step: 1 });
+    realSession.append('system/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'm-sys',
+        role: 'system',
+        source: { kind: 'system-prompt' },
+        content: [{ type: 'text', text: 'HOST_SYSTEM_PROMPT_NOISE '.repeat(200) }],
+      },
+    }, { surfaceOp: 'append' });
+    realSession.append('user/message', {
+      id: 'm-u1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'HUMAN_INITIAL_GOAL: Fix token refresh race condition' }],
+    }, { surfaceOp: 'append' });
+    realSession.append('user/message', {
+      id: 'm-ctx',
+      role: 'user',
+      source: {
+        kind: 'runtime-context',
+        form: 'snapshot',
+        sections: [{ name: 'orchestrator:advise-guidance', text: 'SYNTHETIC_RUNTIME_SNAPSHOT_NOISE' }],
+      },
+      content: [{ type: 'text', text: '<system-reminder>SYNTHETIC_RUNTIME_SNAPSHOT_NOISE</system-reminder>' }],
+    }, { surfaceOp: 'append' });
+    realSession.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'm-a1',
+        role: 'assistant',
+        source: { kind: 'model', provider: 'fast', model: 'flash' },
+        content: [{ type: 'tool-call', id: 'call-read-1', name: 'read_file', arguments: '{"path":"auth.ts"}' }],
+      },
+    }, { surfaceOp: 'append' });
+    realSession.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'm-t1',
+        role: 'tool',
+        toolCallId: 'call-read-1',
+        isError: false,
+        source: { kind: 'tool', callId: 'call-read-1' },
+        content: [{ type: 'text', text: 'OLD_READ_PAYLOAD '.repeat(900) }],
+      },
+    }, { surfaceOp: 'append' });
+    realSession.append('step/end', { turn: 1, step: 1 });
+    realSession.append('step/start', { turn: 1, step: 2 });
+    realSession.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: {
+        id: 'm-a2',
+        role: 'assistant',
+        source: { kind: 'model', provider: 'fast', model: 'flash' },
+        content: [{ type: 'tool-call', id: 'call-bash-2', name: 'bash', arguments: '{"command":"npm test"}' }],
+      },
+    }, { surfaceOp: 'append' });
+    realSession.append('tool/result', {
+      turn: 1,
+      step: 2,
+      message: {
+        id: 'm-t2',
+        role: 'tool',
+        toolCallId: 'call-bash-2',
+        isError: true,
+        source: { kind: 'tool', callId: 'call-bash-2' },
+        content: [{ type: 'text', text: 'HUGE_TRACE_MIDDLE '.repeat(1800) + '\nFINAL_STACK_TAIL_ASSERT_LINE_42' }],
+      },
+    }, { surfaceOp: 'append' });
+    realSession.append('step/end', { turn: 1, step: 2 });
+    realSession.append('step/start', { turn: 1, step: 3 });
+    realSession.append('assistant/message', {
+      turn: 1,
+      step: 3,
+      message: {
+        id: 'm-a3',
+        role: 'assistant',
+        source: { kind: 'model', provider: 'fast', model: 'flash' },
+        content: [{ type: 'tool-call', id: 'call-adv-now', name: CONSULT_TOOL_NAME, arguments: '{"question":"DEDUP_INFLIGHT_QUESTION"}' }],
+      },
+    }, { surfaceOp: 'append' });
+
+    const realTranscript = buildConsultTranscript({ session: realSession }, { maxTokens: 1800 });
+    assert.doesNotMatch(realTranscript, /HOST_SYSTEM_PROMPT_NOISE/, 'strips host system prompt');
+    assert.doesNotMatch(realTranscript, /SYNTHETIC_RUNTIME_SNAPSHOT_NOISE/, 'strips synthetic runtime-context user snapshots');
+    assert.doesNotMatch(realTranscript, /DEDUP_INFLIGHT_QUESTION/, 'omits unsettled in-flight ask_advisor tool_call duplicate');
+    assert.match(realTranscript, /HUMAN_INITIAL_GOAL/, 'preserves initial human user goal under heavy truncation');
+    assert.match(realTranscript, /\[tool_result:bash:error\]/, 'correlates DSH role=tool message to tool name and error flag');
+    assert.match(realTranscript, /FINAL_STACK_TAIL_ASSERT_LINE_42/, 'preserves tail of oversized latest traceback');
+    assert.ok(realTranscript.length <= 1800 * 4, 'strictly bounds single huge entry within budget');
+
+    // C) P1-3: Fallback to Strong model (e.g. image unsupported on Executor) disables self-consultation
+    const fbState = createOrchestratorState();
+    const fbRules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      plannerProvider: 'strong',
+      plannerModel: 'vision-pro',
+      executorProvider: 'fast',
+      executorModel: 'text-only',
+      advisorConsultTool: true,
+    });
+    const fbRouter = createRouter({
+      state: fbState,
+      getRules: () => fbRules,
+      resolveModelInfo: async (_p, m) => (m === 'text-only'
+        ? { inputModalities: ['text'] }
+        : { inputModalities: ['text', 'image'] }),
+    });
+    const fbAdvise = createAdviseController({
+      state: fbState,
+      getRules: () => fbRules,
+      getTools: () => ({ get: (n) => (n === CONSULT_TOOL_NAME ? { name: CONSULT_TOOL_NAME } : undefined) }),
+      getLlm: () => exLlm,
+      isConsultToolRegistered: () => true,
+    });
+    const fbAgent = makeDsh02Agent('sess-img-fb', {
+      provider: 'strong',
+      model: 'vision-pro',
+      messages: [{ role: 'user', content: [{ type: 'image' }, { type: 'text', text: 'look' }] }],
+    });
+    await fbRouter.warmConfiguredModels(fbRules, [fbAgent]);
+    const fbDec = fbRouter.reconcileMainAgent({ agent: fbAgent, nativePlanActive: false, reason: 'turn:execute' });
+    assert.equal(fbDec.role, 'planner', 'falls back to Strong model for image input');
+    assert.equal(fbState.getSession('sess-img-fb').phase, 'idle');
+    assert.equal(fbAdvise.shouldEnableAdvise(fbAgent), false, 'Strong fallback must not enable self-consultation');
+    assert.equal(fbAdvise.getConsultAvailability(fbAgent).available, false);
+    assert.equal(fbAdvise.shouldAdmitConsultTool(fbAgent), false, 'unadmitted session stays unadmitted while on Strong fallback');
+    assert.equal(fbAdvise.renderSection(fbAgent), '');
+
+    // D) P2-1 & P2-3: PTC preset viaPtc detection on direct ToolsService + nested PTC run_code deduplication + advisor trace
+    const ptcState = createOrchestratorState();
+    const ptcSess = ptcState.getOrCreateSession('sess-ptc-direct', { agentPreset: 'ptc' });
+    ptcSess.phase = 'execute';
+    ptcSess.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+    ptcState.setBaselineTarget('sess-ptc-direct', { provider: 'strong', model: 'r1' });
+    const ptcDirectAdvise = createAdviseController({
+      state: ptcState,
+      getRules: () => exRules,
+      getTools: () => ({
+        get: (n) => {
+          if (n === CONSULT_TOOL_NAME) return { name: CONSULT_TOOL_NAME };
+          if (n === 'subagent') return { name: 'subagent', parameters: { properties: { provider: {}, model: {} } } };
+          return undefined;
+        },
+      }),
+      getLlm: () => ({
+        stream: () => (async function* () {
+          yield { type: 'text-delta', text: '1. Fix X\n2. Test Y\n3. Go' };
+          yield { type: 'usage', usage: { inputTokens: 400, outputTokens: 40, totalTokens: 440 } };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        }()),
+      }),
+      isConsultToolRegistered: () => true,
+      getSubagentAllowedRoutes: () => [{ provider: 'strong', model: 'r1' }, { provider: 'fast', model: 'flash' }],
+    });
+    const ptcDirectAgent = {
+      id: 'sess-ptc-direct',
+      session: { header: { agentPreset: 'ptc' }, deriveMessages: () => [{ role: 'user', content: 'Fix' }] },
+      model: { current: () => ({ provider: 'fast', model: 'flash' }) },
+    };
+    assert.equal(ptcDirectAdvise.readConsultCapability(ptcDirectAgent)?.viaPtc, true, 'ptc preset marks ask_advisor as viaPtc');
+    assert.equal(ptcDirectAdvise.readSubagentCapability(ptcDirectAgent)?.viaPtc, true, 'ptc preset marks subagent as viaPtc');
+    assert.ok(ptcDirectAdvise.renderSection(ptcDirectAgent).includes('`ask_advisor` (via `run_code`)'));
+
+    // Nested PTC subcall fails, outer run_code catches & succeeds -> consecutive error must NOT be wiped by outer run_code!
+    await ptcDirectAdvise.onPostExecute(
+      { name: 'bash', agent: ptcDirectAgent, parent: Symbol('ptc') },
+      { isError: true, error: new Error('exit 1') },
+      async () => ({ kind: 'accept' }),
+    );
+    assert.equal(ptcState.getSession('sess-ptc-direct').consecutiveToolErrors, 1);
+    assert.equal(ptcState.getSession('sess-ptc-direct').executeToolSteps, 1);
+    await ptcDirectAdvise.onPostExecute(
+      { name: 'run_code', agent: ptcDirectAgent },
+      { isError: false },
+      async () => ({ kind: 'accept' }),
+    );
+    assert.equal(ptcState.getSession('sess-ptc-direct').consecutiveToolErrors, 1, 'outer run_code success preserves nested subcall failure streak');
+    assert.equal(ptcState.getSession('sess-ptc-direct').executeToolSteps, 1, 'outer run_code does not double-count step');
+
+    // Advisor trace + usage attachment + contextWindow clamping on consultTool
+    const traceConsult = createConsultTool({
+      getLlm: () => ({
+        stream: () => (async function* () {
+          yield { type: 'text-delta', text: '1. Diagnosis\n2. Check\n3. Done' };
+          yield { type: 'usage', usage: { inputTokens: 800, outputTokens: 60, totalTokens: 860 } };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        }()),
+      }),
+      advise: ptcDirectAdvise,
+      state: ptcState,
+      getRules: () => exRules,
+      getModelContextWindow: () => 8000,
+    });
+    const okConsult = await traceConsult.execute({ question: 'Check fix' }, { agent: ptcDirectAgent });
+    assert.equal(okConsult.ok, true);
+    const snapTraces = ptcState.serialize().traces;
+    assert.equal(snapTraces[0].role, 'advisor');
+    assert.equal(snapTraces[0].reason, 'consult:ask_advisor');
+    assert.equal(snapTraces[0].usage.totalTokens, 860, 'consult trace records usage');
+
+    // E) P3: routes.js split multi-byte UTF-8 chunks
+    const { EventEmitter } = await import('node:events');
+    const routeMap = new Map();
+    mountOrchestratorRoutes(
+      { register: (r) => { routeMap.set(r.path, r.handler); return () => {}; } },
+      { state: ptcState, getRules: () => exRules, getLiveAgent: () => ptcDirectAgent },
+    );
+    const bodyBuf = Buffer.from(JSON.stringify({ sessionId: 'sess-ptc-direct', enabled: false, note: '中文跨包测试' }), 'utf8');
+    const splitIdx = bodyBuf.indexOf(Buffer.from('跨', 'utf8')) + 1;
+    const req = new EventEmitter();
+    req.method = 'POST';
+    req.url = '/orchestrator/session-advise';
+    let resCode = 0;
+    let resBody = '';
+    const res = {
+      writeHead(c) { resCode = c; },
+      end(b) { resBody = b || ''; },
+    };
+    const p = routeMap.get('/orchestrator/session-advise')(req, res);
+    req.emit('data', bodyBuf.subarray(0, splitIdx));
+    req.emit('data', bodyBuf.subarray(splitIdx));
+    req.emit('end');
+    await p;
+    assert.equal(resCode, 200, 'split multi-byte UTF-8 JSON body parses cleanly');
+    assert.equal(JSON.parse(resBody).session.adviseOverride, false);
   });
 
   console.log(`\nAll ${passed} orchestrator test suites passed.`);

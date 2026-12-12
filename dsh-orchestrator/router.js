@@ -367,6 +367,12 @@ export function createRouter({
     return getModelInfoSync(provider, model, now) !== null;
   }
 
+  function getModelContextWindowSync(provider, model, now = Date.now()) {
+    if (!provider || !model) return undefined;
+    const win = getModelInfoSync(provider, model, now)?.context?.contextWindow;
+    return typeof win === "number" && Number.isFinite(win) && win > 0 ? win : undefined;
+  }
+
   /**
    * Resolve a configured reasoning effort (concrete or `auto-*`) to a DSH-accepted concrete id
    * using cached `ModelInfo`, omitting unresolved `auto-*` tokens so DSH falls back to model default.
@@ -936,6 +942,7 @@ export function createRouter({
     warmModelInfo,
     warmConfiguredModels,
     hasModelInfoSync,
+    getModelContextWindowSync,
     resolveConcreteEffort,
     resolveStrongTarget: (session, rules, fallbackSelection) => resolveStrongTarget(session, rules, fallbackSelection),
     reconcileMainAgent,
