@@ -3302,7 +3302,14 @@ async function runTests() {
       for (const command of ['grep test missing', 'npm test | tee log', 'npm test && false']) {
         assert.equal(await check(command), undefined);
       }
-      for (const value of [{ timedOut: true }, { kind: 'promoted' }, { exitCode: null }, { exitCode: 127 }]) {
+      for (const value of [
+        { timedOut: true },
+        { kind: 'promoted' },
+        { exitCode: null },
+        { exitCode: 127 },
+        { sandbox: { mode: 'read-only', denied: true } },
+        { sandbox: { mode: 'read-only', denied: false, runnerFailed: true } },
+      ]) {
         assert.equal(await check('npm test', value), undefined);
       }
     }
@@ -3314,7 +3321,11 @@ async function runTests() {
       ['cd "sub pkg" && npm test', 'npm test', '/project/sub pkg'],
       ["npm --prefix 'sub pkg' test", 'npm test', '/project/sub pkg'],
       ['pnpm exec vitest', 'pnpm vitest'],
+      ['npx vitest run', 'vitest run'],
+      ['tsc --noEmit', 'npx tsc --noEmit'],
+      ['bunx jest auth', 'jest auth'],
       ['PYTHONPATH=. pytest tests/auth.py -q 2>&1', 'pytest tests/auth.py -vv'],
+      ['python3 -m pytest tests/auth.py', 'pytest tests/auth.py'],
       ['pytest tests/auth.py', 'pytest tests/auth.py -k test_login'],
       ['pytest tests/auth.py', 'pytest tests/auth.py -k="test_login"'],
       ['uv run pytest'], ['poetry run pytest'], ['python -m pytest'],
@@ -3378,6 +3389,14 @@ async function runTests() {
     await post('edit');
     assert.match(await check('pytest a.py'), /same verification/);
     assert.equal(await check('pytest a.py -k login'), undefined);
+
+    state.onNewUserTurn(agent.id);
+    await post('str_replace_editor', undefined, { arguments: { command: 'str_replace', path: '/project/a.js' } });
+    assert.equal(await check('vitest run'), undefined);
+    await post('str_replace_editor', undefined, { arguments: { command: 'view', path: '/project/a.js' } });
+    assert.equal(await check('npx vitest run'), undefined);
+    await post('str_replace_editor', undefined, { arguments: { command: 'insert', path: '/project/a.js' } });
+    assert.match(await check('npx vitest run'), /same verification/);
 
     rules.advisorConsultTool = false;
     assert.equal(await check('node --test'), undefined);

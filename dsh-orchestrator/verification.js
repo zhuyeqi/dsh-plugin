@@ -2,7 +2,7 @@ import { posix, win32 } from 'node:path';
 
 const SIMPLE_CHECKS = [
   /^node\s+(?:--test|(?:\.\/)?tests?\/run-tests\.[cm]?js)(?:\s|$)/,
-  /^(?:npx\s+)?(?:jest|vitest|tsc|eslint)(?:\s|$)/,
+  /^(?:(?:npx|bunx)\s+)?(?:jest|vitest|tsc|eslint)(?:\s|$)/,
   /^(?:(?:uv|poetry)\s+run\s+)?(?:python3?\s+-m\s+)?(?:pytest|unittest)(?:\s|$)/,
   /^go\s+(?:test|build|vet)(?:\s|$)/,
   /^cargo\s+(?:test|build|check|clippy)(?:\s|$)/,
@@ -95,7 +95,9 @@ export function verificationKeys(shell, cwd, raw) {
   } else if (/^(?:\.[\\/])?gradlew?(?:\.bat)?$/.test(runner)) {
     check = javaCheck(args, false);
   } else if (SIMPLE_CHECKS.some(pattern => pattern.test(command))) {
-    check = args;
+    if (runner === 'npx' || runner === 'bunx') check = args.slice(1);
+    else if (/^python3?$/.test(runner) && args[1] === '-m') check = args.slice(2);
+    else check = args;
   }
   if (!check) return null;
 
@@ -107,7 +109,7 @@ export function verificationKeys(shell, cwd, raw) {
   for (let i = 0; i < check.length; i++) {
     const arg = check[i];
     if (pytest && /^(?:-v+|-q+|--verbose|--quiet)$/.test(arg)) continue;
-    if (arg === '--verbose' && /^(?:npm|pnpm|yarn|bun|npx|jest|vitest|cargo)$/.test(runner)) continue;
+    if (arg === '--verbose' && /^(?:npm|pnpm|yarn|bun|npx|bunx|jest|vitest|cargo)$/.test(runner)) continue;
     if ((pytest && arg === '-k') || (isGradle && arg === '--tests')) {
       if (!check[i + 1]) return null;
       selectors.push(arg, check[++i]);

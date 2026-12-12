@@ -717,14 +717,31 @@ export function createAdviseController({
     return null;
   }
 
+  function isEditToolExec(exec) {
+    if (EDIT_TOOLS.has(exec?.name)) return true;
+    if (exec?.name === 'str_replace_editor') {
+      const cmd = parseToolArgs(exec)?.command;
+      return typeof cmd === 'string' && cmd !== 'view';
+    }
+    return false;
+  }
+
+  function isMutatingExec(exec) {
+    if (exec?.name === 'str_replace_editor') {
+      return parseToolArgs(exec)?.command !== 'view';
+    }
+    return isMutatingToolName(exec?.name);
+  }
+
   function recordRepairStep(exec, result) {
     if (result?.isError !== false || result.error) return false;
-    if (EDIT_TOOLS.has(exec.name)) {
+    if (isEditToolExec(exec)) {
       return state.recordRepairStep(exec.agent.id, { edited: true });
     }
     if (exec.name !== 'bash' && exec.name !== 'pwsh') return false;
     const value = result.value;
     if (value?.kind !== 'foreground' || value.timedOut || value.aborted || value.signal || value.stopped
+        || value.sandbox?.denied || value.sandbox?.runnerFailed
         || !Number.isInteger(value.exitCode) || value.exitCode < 0 || value.exitCode >= 126) return false;
     const keys = verificationKeys(exec.name, value.cwd, parseToolArgs(exec)?.command);
     return keys && state.recordRepairStep(exec.agent.id, { ...keys, passed: value.exitCode === 0 });
@@ -823,7 +840,7 @@ export function createAdviseController({
         recentErrorCount,
         executeToolSteps,
         executeHadMutation,
-      } = state.recordToolOutcome(agent.id, isErr, { mutated: isMutatingToolName(exec?.name) });
+      } = state.recordToolOutcome(agent.id, isErr, { mutated: isMutatingExec(exec) });
 
       if (
         !shouldEnableAdvise(agent)
