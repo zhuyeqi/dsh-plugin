@@ -9,6 +9,37 @@ const WRITE_RUNNERS = /^(?:cp|mv|rm|rmdir|mkdir|touch|tee|ln|install|patch|dd|tr
 /** Git subcommands that rewrite working-tree files. */
 const GIT_WRITE_SUBCOMMANDS = /^(?:apply|am|checkout|restore|reset|stash|merge|rebase|cherry-pick|revert|clean|mv|rm|switch|pull)$/;
 
+const DEV_NULL_RE = /^(?:\/dev\/null|nul)$/i;
+
+function tokenizeWords(command) {
+  const args = [];
+  const token = /(?:"[^"]*"|'[^']*'|[^\s'"])+([ \t]+|$)/y;
+  const part = /"([^"]*)"|'([^']*)'|([^\s'"]+)/g;
+  while (token.lastIndex < command.length) {
+    const match = token.exec(command);
+    if (!match) return null;
+    const rawWord = match[0].slice(0, match[0].length - match[1].length);
+    args.push(rawWord.replace(part, (_, dq, sq, bare) => dq ?? sq ?? bare));
+  }
+  return args;
+}
+
+function stripRedirects(cmd) {
+  let writesFile = false;
+  const redir = /("[^"]*"|'[^']*')|([0-9]*)(>>?|<<<?)(&?[ \t]*(?:"([^"]*)"|'([^']*)'|([^\s'"<>|;&]*)))/g;
+  const rest = cmd.replace(redir, (full, quoted, fd, op, rhs, dq, sq, bare) => {
+    if (quoted) return full;
+    if (op.startsWith('>')) {
+      const target = dq ?? sq ?? bare;
+      if (!rhs.trimStart().startsWith('&') && target && !DEV_NULL_RE.test(target) && (fd === '' || fd === '1')) {
+        writesFile = true;
+      }
+    }
+    return ' ';
+  });
+  return { rest, writesFile };
+}
+
 const SIMPLE_CHECKS = [
   /^node\s+(?:--test|(?:\.\/)?tests?\/run-tests\.[cm]?js)(?:\s|$)/,
   /^(?:(?:npx|bunx)\s+)?(?:jest|vitest|tsc|eslint)(?:\s|$)/,
@@ -86,15 +117,8 @@ export function verificationKeys(shell, cwd, raw) {
   }
   if (/[;&|`\n\r<>$()]/.test(command)) return null;
   command = command.replace(/^(?:[A-Za-z_]\w*=(?:[\w./:@+-]+|"[^"]*"|'[^']*')[ \t]+)+/, '');
-  const args = [];
-  const token = /(?:"[^"]*"|'[^']*'|[^\s'"])+([ \t]+|$)/y;
-  const part = /"([^"]*)"|'([^']*)'|([^\s'"]+)/g;
-  while (token.lastIndex < command.length) {
-    const match = token.exec(command);
-    if (!match) return null;
-    const rawWord = match[0].slice(0, match[0].length - match[1].length);
-    args.push(rawWord.replace(part, (_, dq, sq, bare) => dq ?? sq ?? bare));
-  }
+  const args = tokenizeWords(command);
+  if (!args) return null;
   const runner = args[0];
   let check;
   if (/^(?:npm|pnpm|yarn|bun)$/.test(runner)) {
@@ -150,7 +174,21 @@ export function verificationKeys(shell, cwd, raw) {
 export function isWriteCommand(shell, cwd, raw) {
   if (typeof raw !== 'string' || typeof cwd !== 'string' || !cwd) return false;
   if (verificationKeys(shell, cwd, raw)) return false;
-  let command = raw.trim();
+  let command = raw.trim().replace(/\r\n/g, '\n');
+
+  const nl = command.indexOf('\n');
+  if (nl !== -1) {
+    const header = command.slice(0, nl);
+    const hd = /^((?:[^'"]|"[^"]*"|'[^']*')*?)<<(-?)[ \t]*(?:"([A-Za-z_]\w*)"|'([A-Za-z_]\w*)'|\\?([A-Za-z_]\w*))(.*)$/.exec(header);
+    const delim = hd && (hd[3] ?? hd[4] ?? hd[5]);
+    if (!delim) return false;
+    const lines = command.slice(nl + 1).split('\n');
+    const isEnd = line => (hd[2] === '-' ? line.replace(/^\t+/, '') : line) === delim;
+    if (lines.findIndex(isEnd) !== lines.length - 1) return false;
+    command = `${hd[1]} ${hd[6]}`.trim();
+  }
+
+  command = command.replace(/[ \t]+2>&1$/, '');
   const cd = /^cd[ \t]+(?:"([^"]+)"|'([^']+)'|([\w./@~:\\-]+))[ \t]*&&[ \t]*/.exec(command);
   if (cd) {
     // Only a literal target is trusted; an expanded one hides where the command ran.
@@ -158,20 +196,51 @@ export function isWriteCommand(shell, cwd, raw) {
     command = command.slice(cd[0].length);
   }
   command = command.replace(/^(?:[A-Za-z_]\w*=(?:[\w./:@+-]+|"[^"]*"|'[^']*')[ \t]+)+/, '');
-  // A compound command mixes concerns; only a single simple command is attributed.
-  if (/[;&|`\n]/.test(command)) return false;
-  const words = command.match(/"[^"]*"|'[^']*'|[^\s'"]+/g);
-  if (!words) return false;
-  const args = words.map(word => word.replace(/^(['"])(.*)\1$/, '$2'));
-  const runner = args[0];
-  if (!runner) return false;
-  if (/^git$/.test(runner)) return GIT_WRITE_SUBCOMMANDS.test(args[1] ?? '');
+  if (!/^(?:[^'"]|"[^"]*"|'[^']*')*$/.test(command)) return false;
+  if (/`|\$\(/.test(command.replace(/'[^']*'/g, ''))) return false;
+
+  const unquoted = command.replace(/"[^"]*"|'[^']*'/g, m => ' '.repeat(m.length));
+  // A compound command mixes concerns; only a single simple command (or single pipe to tee) is attributed.
+  if (/[;\n\r]|\|\||(?:^|[^<>])&(?![0-9])/.test(unquoted)) return false;
+
+  const firstPipe = unquoted.indexOf('|');
+  if (firstPipe !== -1) {
+    if (unquoted.indexOf('|', firstPipe + 1) !== -1) return false;
+    const leftArgs = tokenizeWords(stripRedirects(command.slice(0, firstPipe)).rest.trim());
+    const rightArgs = tokenizeWords(stripRedirects(command.slice(firstPipe + 1)).rest.trim());
+    if (!leftArgs?.[0] || CHECK_RUNNERS.test(leftArgs[0]) || rightArgs?.[0] !== 'tee' || rightArgs.includes('--dry-run')) {
+      return false;
+    }
+    return rightArgs.slice(1).some(a => !a.startsWith('-') && !DEV_NULL_RE.test(a));
+  }
 
   // Redirection writes a file, but a build/test runner owns its own output files.
-  const redirects = /(^|[^0-9&])>>?(?!&)/.test(command);
-  if (redirects) return !CHECK_RUNNERS.test(runner);
+  const { rest, writesFile } = stripRedirects(command);
+  const args = tokenizeWords(rest.trim());
+  if (!args) return false;
+  const runner = args[0];
+  if (!runner) return writesFile;
+  if (CHECK_RUNNERS.test(runner)) return false;
+  if (writesFile) return true;
 
-  if (!WRITE_RUNNERS.test(runner)) return false;
+  if (runner === 'git') {
+    let idx = 1;
+    while (idx < args.length && args[idx].startsWith('-')) {
+      if (/^(?:-C|-c|--git-dir|--work-tree)$/.test(args[idx])) idx += 2;
+      else idx += 1;
+    }
+    const sub = args[idx] ?? '';
+    if (!GIT_WRITE_SUBCOMMANDS.test(sub)) return false;
+    const tail = args.slice(idx + 1);
+    if (tail.includes('--dry-run')) return false;
+    if (sub === 'stash') return !/^(?:list|show|create|store|drop|clear)$/.test(tail[0] ?? '');
+    if (sub === 'apply' && tail.some(a => /^--(?:check|stat|numstat|summary)$/.test(a))) return false;
+    if ((sub === 'clean' || sub === 'rm' || sub === 'mv') && tail.some(a => /^-[a-zA-Z]*n/.test(a))) return false;
+    return true;
+  }
+
+  if (!WRITE_RUNNERS.test(runner) || args.includes('--dry-run')) return false;
+  if (runner === 'tee') return args.slice(1).some(a => !a.startsWith('-') && !DEV_NULL_RE.test(a));
   if (/^(?:sed|perl|ruby)$/.test(runner)) return args.slice(1).some(arg => /^-[a-zA-Z]*i/.test(arg));
   return true;
 }

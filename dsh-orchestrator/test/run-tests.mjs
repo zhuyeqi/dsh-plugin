@@ -3402,7 +3402,18 @@ async function runTests() {
     assert.match(await check('npx vitest run'), /same verification/);
 
     // A shell that writes files counts as an edit, but a check or build never arms itself.
-    for (const shellEdit of ['sed -i s/a/b/ f.js', 'git apply changes.patch', 'cp a.js b.js', 'echo hi > f.txt']) {
+    for (const shellEdit of [
+      'sed -i s/a/b/ f.js',
+      "sed -i 's/a;b/c&d/' f.js 2>&1",
+      'git apply changes.patch',
+      'git -C sub checkout -- a.js',
+      'git stash pop',
+      'cp a.js b.js',
+      'echo hi > f.txt',
+      'echo hi | tee f.js',
+      "cat << 'EOF' > f.js\nexport const x = a => a > 0;\nEOF",
+      "cat <<EOF | tee -a f.js\nconst y = 1;\nEOF",
+    ]) {
       state.onNewUserTurn(agent.id);
       await post('bash', { isError: false, value: { kind: 'foreground', cwd: '/project', exitCode: 0 } }, {
         arguments: { command: shellEdit },
@@ -3413,7 +3424,25 @@ async function runTests() {
       });
       assert.match(await check('node --test'), /same verification/, `${shellEdit} counts as an edit`);
     }
-    for (const notAnEdit of ['npm run build', 'go build ./...', 'sed -n 1,5p f.js', 'cat f.js', 'git status']) {
+    for (const notAnEdit of [
+      'npm run build',
+      'go build ./...',
+      'sed -n 1,5p f.js',
+      'cat f.js',
+      'git status',
+      'git stash list',
+      'git stash show -p',
+      'git apply --check changes.patch',
+      'git clean -fdn',
+      'rg "=>" src/',
+      'grep "a > b" app.log',
+      'awk "$1 > 0" data.txt',
+      'grep -q foo f.js >/dev/null',
+      'diff a.js b.js > "/dev/null"',
+      'echo hi | tee /dev/null',
+      'npm test | tee test.log',
+      "python3 - << 'EOF'\nprint(1 > 0)\nEOF",
+    ]) {
       state.onNewUserTurn(agent.id);
       for (let round = 0; round < 2; round++) {
         await post('bash', { isError: false, value: { kind: 'foreground', cwd: '/project', exitCode: 0 } }, {
