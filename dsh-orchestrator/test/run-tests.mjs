@@ -3441,6 +3441,13 @@ async function runTests() {
       assert.match(failedRes.error, /upstream 503/);
       const failRendered = consultEntry.def.output.render({}, failedRes);
       assert.match(failRendered[0].text, /Advisor unavailable: upstream 503/);
+      const degradedPost = await postExecuteHandlers[0](
+        { name: CONSULT_TOOL_NAME, agent },
+        { isError: false, value: failedRes },
+        async () => ({ kind: 'accept', additionalContexts: [] }),
+      );
+      assert.equal(degradedPost.additionalContexts.length, 1, 'emits degradation notice on ask_advisor failure');
+      assert.match(degradedPost.additionalContexts[0].content[0].text, /Advisor unavailable:/);
       await runPost('edit_file', true);
       const afterFail = await runPost('edit_file', true);
       assert.equal(afterFail.additionalContexts.length, 0, 'no further nudges after advisor failure in same turn');
@@ -3585,7 +3592,7 @@ async function runTests() {
     const exRes = await exTool.execute({ question: 'Why?' }, { agent: exAgent });
     assert.equal(exRes.ok, false);
     assert.match(exRes.error, /max_tokens_exhausted/);
-    assert.equal(stExhaust.getSession('sess-exhaust').advisorUnavailableThisTurn, false, 'does not trip permanent unavailable latch on reasoning budget exhaustion');
+    assert.equal(stExhaust.getSession('sess-exhaust').advisorUnavailableThisTurn, false, 'execute() leaves unavailable latch to onPostExecute');
     assert.equal(stExhaust.getSession('sess-exhaust').roleUsage.advisor.totalTokens, 1100, 'still accounts consumed reasoning tokens');
 
     // B) P0-2: buildConsultTranscript against REAL @deepseek-ai/dsh-session SessionStore
@@ -3825,6 +3832,169 @@ async function runTests() {
     await p;
     assert.equal(resCode, 200, 'split multi-byte UTF-8 JSON body parses cleanly');
     assert.equal(JSON.parse(resBody).session.adviseOverride, false);
+  });
+
+  await test('Regressions A/B/C: ask_advisor degradation notice, safe availability checks & /plan hiding', async () => {
+    const baseRules = resolveEffectiveRules({
+      enabled: true,
+      adviseEnabled: true,
+      plannerProvider: 'strong',
+      plannerModel: 'r1',
+      executorProvider: 'fast',
+      executorModel: 'flash',
+      advisorConsultTool: true,
+      advisorConsultMaxTokens: 600,
+    });
+
+    const runDegradationCase = async (label, streamFactory) => {
+      const st = createOrchestratorState();
+      const s = st.getOrCreateSession(`deg-${label}`, { agentPreset: 'standard' });
+      s.phase = 'execute';
+      s.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+      st.setBaselineTarget(s.sessionId, { provider: 'strong', model: 'r1' });
+      const llm = { stream: streamFactory };
+      const ctrl = createAdviseController({
+        state: st,
+        getRules: () => baseRules,
+        getLlm: () => llm,
+        isConsultToolRegistered: () => true,
+      });
+      const tool = createConsultTool({
+        getLlm: () => llm,
+        advise: ctrl,
+        state: st,
+        getRules: () => baseRules,
+      });
+      const agent = {
+        id: s.sessionId,
+        session: { header: { agentPreset: 'standard' }, deriveMessages: () => [{ role: 'user', content: 'Help' }] },
+      };
+      const value = await tool.execute({ question: 'Check?' }, { agent });
+      assert.equal(value.ok, false, `${label}: execute fails`);
+      const post1 = await ctrl.onPostExecute(
+        { name: CONSULT_TOOL_NAME, agent },
+        { isError: false, value },
+        async () => ({ kind: 'accept', additionalContexts: [] }),
+      );
+      assert.equal(st.getSession(s.sessionId).advisorUnavailableThisTurn, true, `${label}: marks unavailable in onPostExecute`);
+      assert.equal(post1.additionalContexts.length, 1, `${label}: emits 1 degradation reminder`);
+      assert.match(post1.additionalContexts[0].content[0].text, /Advisor unavailable:/);
+
+      const post2 = await ctrl.onPostExecute(
+        { name: CONSULT_TOOL_NAME, agent },
+        { isError: false, value },
+        async () => ({ kind: 'accept', additionalContexts: [] }),
+      );
+      assert.equal(post2.additionalContexts.length, 0, `${label}: suppresses duplicate reminder in same turn`);
+    };
+
+    await runDegradationCase('finish-error', () => (async function* () {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMIT', message: '429' } } };
+    }()));
+    await runDegradationCase('empty-stop', () => (async function* () {
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    }()));
+    await runDegradationCase('reasoning-max-tokens', () => (async function* () {
+      yield { type: 'block-start', index: 0, blockType: 'reasoning' };
+      yield { type: 'reasoning-delta', index: 0, text: 'thinking...' };
+      yield { type: 'finish', reason: { kind: 'max-tokens' } };
+    }()));
+
+    const stGate = createOrchestratorState();
+    const sGate = stGate.getOrCreateSession('deg-gate', { agentPreset: 'standard' });
+    sGate.phase = 'execute';
+    sGate.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+    const gateCtrl = createAdviseController({
+      state: stGate,
+      getRules: () => baseRules,
+      getLlm: () => ({ stream: () => (async function* () {})() }),
+      isConsultToolRegistered: () => true,
+    });
+    const gatePost = await gateCtrl.onPostExecute(
+      { name: CONSULT_TOOL_NAME, agent: { id: 'deg-gate', session: { header: { agentPreset: 'standard' } } } },
+      { isError: false, value: { ok: false, error: 'budget_exhausted' } },
+      async () => ({ kind: 'accept', additionalContexts: [] }),
+    );
+    assert.equal(stGate.getSession('deg-gate').advisorUnavailableThisTurn, false);
+    assert.equal(gatePost.additionalContexts.length, 0);
+
+    const stErr = createOrchestratorState();
+    const sErr = stErr.getOrCreateSession('err-avail', { agentPreset: 'standard' });
+    sErr.phase = 'execute';
+    sErr.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+    stErr.setBaselineTarget('err-avail', { provider: 'strong', model: 'r1' });
+    const errAgent = { id: 'err-avail', session: { header: { agentPreset: 'standard' } } };
+
+    const effortBoomCtrl = createAdviseController({
+      state: stErr,
+      getRules: () => baseRules,
+      getLlm: () => ({ stream: () => (async function* () {})() }),
+      isConsultToolRegistered: () => true,
+      resolveConcreteEffort: () => { throw new Error('effort exploded'); },
+    });
+    assert.deepEqual(effortBoomCtrl.getConsultAvailability(errAgent), { available: false, reason: 'availability_error' });
+    assert.equal(effortBoomCtrl.shouldAdmitConsultTool(errAgent), false);
+    assert.equal(effortBoomCtrl.resolveStrongForAgent(errAgent), null, 'resolveStrongForAgent catches callback throw');
+    assert.equal(effortBoomCtrl.renderSection(errAgent), '', 'renderSection catches resolveConcreteEffort throw in resolveStrongWithEffort');
+    const rulesBoomCtrl = createAdviseController({
+      state: stErr,
+      getRules: () => { throw new Error('rules exploded'); },
+    });
+    assert.equal(rulesBoomCtrl.shouldEnableAdvise(errAgent), false, 'shouldEnableAdvise catches callback throw');
+    assert.deepEqual(effortBoomCtrl.getAdvisorAvailability(errAgent), { available: false, reason: 'availability_error' });
+    const safePost = await effortBoomCtrl.onPostExecute(
+      { name: 'bash', agent: errAgent },
+      { isError: true, error: new Error('fail') },
+      async () => ({ kind: 'accept', additionalContexts: [] }),
+    );
+    assert.equal(safePost.kind, 'accept', 'onPostExecute never crashes tool execution when callbacks throw');
+
+    const llmBoomCtrl = createAdviseController({
+      state: stErr,
+      getRules: () => baseRules,
+      getLlm: () => { throw new Error('llm exploded'); },
+      isConsultToolRegistered: () => true,
+    });
+    assert.deepEqual(llmBoomCtrl.getConsultAvailability(errAgent), { available: false, reason: 'availability_error' });
+    assert.equal(llmBoomCtrl.shouldAdmitConsultTool(errAgent), false);
+
+    const stPlan = createOrchestratorState();
+    const sPlan = stPlan.getOrCreateSession('plan-hide', { agentPreset: 'standard' });
+    sPlan.phase = 'execute';
+    sPlan.activeTarget = { provider: 'fast', model: 'flash', role: 'executor' };
+    stPlan.setBaselineTarget('plan-hide', { provider: 'strong', model: 'r1' });
+    const planAgent = { id: 'plan-hide', session: { header: { agentPreset: 'standard' } } };
+    const planCtrl = createAdviseController({
+      state: stPlan,
+      getRules: () => baseRules,
+      getLlm: () => ({ stream: () => (async function* () {})() }),
+      isConsultToolRegistered: () => true,
+    });
+    assert.equal(planCtrl.shouldAdmitConsultTool(planAgent), true, 'admits in execute phase');
+
+    stPlan.enterNativePlan('plan-hide', 'test-enter');
+    assert.equal(planCtrl.getConsultAvailability(planAgent).reason, 'plan_phase');
+    assert.equal(planCtrl.shouldAdmitConsultTool(planAgent), false, 'hides ask_advisor after entering /plan');
+
+    stPlan.exitNativePlan('plan-hide', { switched: true, reason: 'test-exit' });
+    assert.equal(planCtrl.shouldAdmitConsultTool(planAgent), true, 're-admits ask_advisor after exiting /plan to execute');
+
+    stPlan.enterNativePlan('plan-hide', 'test-enter-2');
+    assert.equal(planCtrl.shouldAdmitConsultTool(planAgent), false);
+    stPlan.setSessionAdvise('plan-hide', false);
+    stPlan.exitNativePlan('plan-hide', { switched: true, reason: 'test-exit-2' });
+    assert.equal(planCtrl.shouldAdmitConsultTool(planAgent), false, 're-evaluates availability when exiting /plan');
+
+    // Re-enable in execute, then verify session lock & Strong capability fallback also clear sticky admission
+    stPlan.setSessionAdvise('plan-hide', true);
+    assert.equal(planCtrl.shouldAdmitConsultTool(planAgent), true);
+    stPlan.setSessionLock('plan-hide', true);
+    assert.equal(planCtrl.shouldAdmitConsultTool(planAgent), false, 'hides ask_advisor when session is locked to baseline');
+    stPlan.setSessionLock('plan-hide', false);
+    assert.equal(planCtrl.shouldAdmitConsultTool(planAgent), true);
+    sPlan.phase = 'idle';
+    sPlan.activeTarget = { provider: 'strong', model: 'r1', role: 'planner' };
+    assert.equal(planCtrl.shouldAdmitConsultTool(planAgent), false, 'hides ask_advisor when routed back to Strong fallback');
   });
 
   console.log(`\nAll ${passed} orchestrator test suites passed.`);

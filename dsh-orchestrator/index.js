@@ -552,12 +552,14 @@ export function apply(ctx, config) {
           const liveAgent = getLiveAgent(sessionId);
           const currentRules = getRules();
           if (active && !prevActive) {
+            advise.clearSessionState(sessionId);
             if (liveAgent && currentRules.enabled) {
               router.onEnterNativePlan({ agent: liveAgent, reason: 'native-plan:event' });
             } else {
               state.enterNativePlan(sessionId, 'native-plan:event');
             }
           } else if (!active && (prevActive || wasPlanPhase)) {
+            advise.clearSessionState(sessionId);
             if (liveAgent && currentRules.enabled) {
               router.onExitNativePlan({ agent: liveAgent, reason: 'native-plan:event-off' });
             } else if (current) {
@@ -649,6 +651,7 @@ export function apply(ctx, config) {
         flushNow: () => persistence.flushSync(() => state.serialize()),
         onBeforeStatus: (sessionId) => reconcileNativePlan(sessionId),
         onSessionLock: (sessionId, locked) => {
+          advise.clearSessionState(sessionId);
           reconcileNativePlan(sessionId);
           const liveAgent = getLiveAgent(sessionId);
           if (!liveAgent) return;
@@ -688,9 +691,11 @@ export function apply(ctx, config) {
           if (outcome === 'committed' || outcome === 'noop') {
             pendingTransitions.get(sessionId)?.delete('plan-mode');
             if (desired && sess?.nativePlanActive !== true) {
+              advise.clearSessionState(sessionId);
               if (rules.enabled) router.onEnterNativePlan({ agent: liveAgent, reason: 'native-plan:dock-toggle' });
               else state.enterNativePlan(sessionId, 'native-plan:dock-toggle');
             } else if (!desired && sess?.nativePlanActive === true) {
+              advise.clearSessionState(sessionId);
               if (rules.enabled) router.onExitNativePlan({ agent: liveAgent, reason: 'native-plan:dock-toggle' });
               else state.exitNativePlan(sessionId, { switched: false, reason: 'native-plan:dock-toggle' });
             }

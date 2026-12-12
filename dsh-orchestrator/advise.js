@@ -366,19 +366,23 @@ export function createAdviseController({
   }
 
   function shouldEnableAdvise(agent) {
-    if (!agent?.id) return false;
-    const rules = getRules();
-    if (!rules.enabled) return false;
-    if (!rules.executorProvider || !rules.executorModel) return false;
-    if (agent?.session?.header?.origin === 'subagent') return false;
-    const session = state.getSession(agent.id);
-    if (!session || session.isSubagent || session.locked) return false;
-    if (!isSupportedMainPreset(session.agentPreset)) return false;
-    if (session.nativePlanActive || session.phase !== 'execute') return false;
-    if (session.activeTarget?.role && session.activeTarget.role !== 'executor') return false;
-    if (!state.isAdviseEnabled(session.sessionId, rules)) return false;
+    try {
+      if (!agent?.id) return false;
+      const rules = getRules();
+      if (!rules.enabled) return false;
+      if (!rules.executorProvider || !rules.executorModel) return false;
+      if (agent?.session?.header?.origin === 'subagent') return false;
+      const session = state.getSession(agent.id);
+      if (!session || session.isSubagent || session.locked) return false;
+      if (!isSupportedMainPreset(session.agentPreset)) return false;
+      if (session.nativePlanActive || session.phase !== 'execute') return false;
+      if (session.activeTarget?.role && session.activeTarget.role !== 'executor') return false;
+      if (!state.isAdviseEnabled(session.sessionId, rules)) return false;
 
-    return isStrongDistinctFromExecutor(session, rules);
+      return isStrongDistinctFromExecutor(session, rules);
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -484,77 +488,96 @@ export function createAdviseController({
   }
 
   function resolveStrongForAgent(agent) {
-    if (!agent?.id) return null;
-    const session = state.getSession(agent.id);
-    return resolveStrongWithEffort(session, getRules());
+    try {
+      if (!agent?.id) return null;
+      const session = state.getSession(agent.id);
+      return resolveStrongWithEffort(session, getRules());
+    } catch {
+      return null;
+    }
   }
 
   function getConsultAvailability(agent, { ignorePhase = false } = {}) {
-    if (!agent?.id) return { available: false, reason: 'session_unavailable' };
-    const rules = getRules();
-    if (!rules.enabled) return { available: false, reason: 'disabled' };
-    if (!rules.advisorConsultTool) return { available: false, reason: 'consult_disabled' };
-    if (!rules.executorProvider || !rules.executorModel) {
-      return { available: false, reason: 'executor_unset' };
-    }
-    if (agent?.session?.header?.origin === 'subagent') {
-      return { available: false, reason: 'subagent_session' };
-    }
-    const session = state.getSession(agent.id);
-    if (!session || session.isSubagent) return { available: false, reason: 'session_unavailable' };
-    if (session.locked) return { available: false, reason: 'locked' };
-    if (!isSupportedMainPreset(session.agentPreset)) return { available: false, reason: 'unsupported_preset' };
-    if (!ignorePhase) {
-      if (session.nativePlanActive || session.phase === 'plan') {
-        return { available: false, reason: 'plan_phase' };
+    try {
+      if (!agent?.id) return { available: false, reason: 'session_unavailable' };
+      const rules = getRules();
+      if (!rules.enabled) return { available: false, reason: 'disabled' };
+      if (!rules.advisorConsultTool) return { available: false, reason: 'consult_disabled' };
+      if (!rules.executorProvider || !rules.executorModel) {
+        return { available: false, reason: 'executor_unset' };
       }
-      if (session.phase !== 'execute' || (session.activeTarget?.role && session.activeTarget.role !== 'executor')) {
-        return { available: false, reason: 'not_in_execute_phase' };
+      if (agent?.session?.header?.origin === 'subagent') {
+        return { available: false, reason: 'subagent_session' };
       }
+      const session = state.getSession(agent.id);
+      if (!session || session.isSubagent) return { available: false, reason: 'session_unavailable' };
+      if (session.locked) return { available: false, reason: 'locked' };
+      if (!isSupportedMainPreset(session.agentPreset)) return { available: false, reason: 'unsupported_preset' };
+      if (!ignorePhase) {
+        if (session.nativePlanActive || session.phase === 'plan') {
+          return { available: false, reason: 'plan_phase' };
+        }
+        if (session.phase !== 'execute' || (session.activeTarget?.role && session.activeTarget.role !== 'executor')) {
+          return { available: false, reason: 'not_in_execute_phase' };
+        }
+      }
+      if (!state.isAdviseEnabled(session.sessionId, rules)) return { available: false, reason: 'advise_disabled' };
+      if (!isStrongDistinctFromExecutor(session, rules)) return { available: false, reason: 'same_as_executor' };
+      const strong = resolveStrongWithEffort(session, rules);
+      if (!strong) return { available: false, reason: 'no_strong_target' };
+      if (typeof isConsultToolRegistered === 'function' && !isConsultToolRegistered()) {
+        return { available: false, reason: 'consult_unregistered' };
+      }
+      const llm = typeof getLlm === 'function' ? getLlm() : null;
+      if (!llm || typeof llm.stream !== 'function') {
+        return { available: false, reason: 'llm_unavailable' };
+      }
+      if (typeof state.isAdvisorBudgetExhausted === 'function' && state.isAdvisorBudgetExhausted(agent.id, rules)) {
+        return { available: false, reason: 'budget_exhausted' };
+      }
+      return { available: true, reason: 'ok' };
+    } catch {
+      return { available: false, reason: 'availability_error' };
     }
-    if (!state.isAdviseEnabled(session.sessionId, rules)) return { available: false, reason: 'advise_disabled' };
-    if (!isStrongDistinctFromExecutor(session, rules)) return { available: false, reason: 'same_as_executor' };
-    const strong = resolveStrongWithEffort(session, rules);
-    if (!strong) return { available: false, reason: 'no_strong_target' };
-    if (typeof isConsultToolRegistered === 'function' && !isConsultToolRegistered()) {
-      return { available: false, reason: 'consult_unregistered' };
-    }
-    const llm = typeof getLlm === 'function' ? getLlm() : null;
-    if (!llm || typeof llm.stream !== 'function') {
-      return { available: false, reason: 'llm_unavailable' };
-    }
-    if (typeof state.isAdvisorBudgetExhausted === 'function' && state.isAdvisorBudgetExhausted(agent.id, rules)) {
-      return { available: false, reason: 'budget_exhausted' };
-    }
-    return { available: true, reason: 'ok' };
   }
 
   /**
-   * Session-sticky tool admission predicate for `tools.register(consultTool, { when })`.
-   * Matches `@deepseek-ai/dsh-plan-mode` progressive disclosure: once admitted into a session's
-   * tool declarations, keep the tool schema admitted across mid-session advisor toggles, soft
-   * budget caps, and `/plan` transitions so the leading `tools` prefix never churns and busts
-   * the Executor's Prompt Cache. Dynamic gating is enforced via runtime-context prompt snapshots
-   * and inside `ask_advisor.execute()`.
+   * Sticky within Execute phase so mid-session toggles/caps don't churn tool declarations and
+   * bust the Executor's Prompt Cache; cleared on lock or leaving Execute (including `/plan` and
+   * Strong fallback) so the tool stays hidden outside Executor turns.
    */
   function shouldAdmitConsultTool(agent) {
-    if (!agent?.id) return false;
-    const rules = getRules();
-    if (!rules.enabled || !rules.advisorConsultTool) return false;
-    if (!rules.executorProvider || !rules.executorModel) return false;
-    if (agent?.session?.header?.origin === 'subagent') return false;
-    const session = state.getSession(agent.id);
-    if (!session || session.isSubagent) return false;
-    if (!isSupportedMainPreset(session.agentPreset)) return false;
+    try {
+      if (!agent?.id) return false;
+      const rules = getRules();
+      if (!rules.enabled || !rules.advisorConsultTool) return false;
+      if (!rules.executorProvider || !rules.executorModel) return false;
+      if (agent?.session?.header?.origin === 'subagent') return false;
+      const session = state.getSession(agent.id);
+      if (!session || session.isSubagent) return false;
+      if (!isSupportedMainPreset(session.agentPreset)) return false;
 
-    if (admittedConsultSessions.has(agent.id)) {
-      return true;
+      if (
+        session.locked
+        || session.nativePlanActive
+        || session.phase !== 'execute'
+        || (session.activeTarget?.role && session.activeTarget.role !== 'executor')
+      ) {
+        admittedConsultSessions.delete(agent.id);
+        return false;
+      }
+
+      if (admittedConsultSessions.has(agent.id)) {
+        return true;
+      }
+      if (getConsultAvailability(agent).available) {
+        admittedConsultSessions.add(agent.id);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
     }
-    if (getConsultAvailability(agent).available) {
-      admittedConsultSessions.add(agent.id);
-      return true;
-    }
-    return false;
   }
 
   function readConsultCapability(agent, { scope = undefined, toolSet = undefined } = {}) {
@@ -628,16 +651,20 @@ export function createAdviseController({
   }
 
   function renderSection(agent, asmCtx = undefined) {
-    if (!agent?.id) return '';
-    const subagent = readSubagentCapability(agent, {
-      scope: asmCtx?.scope,
-      toolSet: asmCtx?.toolSet,
-    });
-    const sections = [
-      subagent ? renderSubagentRoutingSection(agent, asmCtx, subagent) : '',
-      renderAdviseSection(agent, asmCtx, subagent),
-    ].filter(Boolean);
-    return sections.join('\n\n');
+    try {
+      if (!agent?.id) return '';
+      const subagent = readSubagentCapability(agent, {
+        scope: asmCtx?.scope,
+        toolSet: asmCtx?.toolSet,
+      });
+      const sections = [
+        subagent ? renderSubagentRoutingSection(agent, asmCtx, subagent) : '',
+        renderAdviseSection(agent, asmCtx, subagent),
+      ].filter(Boolean);
+      return sections.join('\n\n');
+    } catch {
+      return '';
+    }
   }
 
   function buildReminderNotice(summary, text) {
@@ -707,210 +734,218 @@ export function createAdviseController({
 
   async function onPostExecute(exec, result, next) {
     const downstream = await next();
-    const agent = exec?.agent;
-    if (!agent?.id) return downstream;
+    try {
+      const agent = exec?.agent;
+      if (!agent?.id) return downstream;
 
-    const session = state.getSession(agent.id);
-    if (!session || session.isSubagent) return downstream;
+      const session = state.getSession(agent.id);
+      if (!session || session.isSubagent) return downstream;
 
-    const rules = getRules();
-    if (!rules.enabled) return downstream;
+      const rules = getRules();
+      if (!rules.enabled) return downstream;
 
-    const isErr = Boolean(result?.isError && !isHumanDecisionResult({ error: result?.error }));
+      const isErr = Boolean(result?.isError && !isHumanDecisionResult({ error: result?.error }));
 
-    if (exec?.parent !== undefined) {
-      session._ptcHadSubCalls = true;
-    } else if (exec?.name === 'run_code') {
-      const hadNested = Boolean(session._ptcHadSubCalls);
-      session._ptcHadSubCalls = false;
-      if (hadNested && !isErr) {
+      if (exec?.parent !== undefined) {
+        session._ptcHadSubCalls = true;
+      } else if (exec?.name === 'run_code') {
+        const hadNested = Boolean(session._ptcHadSubCalls);
+        session._ptcHadSubCalls = false;
+        if (hadNested && !isErr) {
+          return downstream;
+        }
+      }
+
+      if (exec?.name === CONSULT_TOOL_NAME) {
+        const errCode = result?.value && typeof result.value === 'object' ? result.value.error : undefined;
+        const payloadFailed = Boolean(result?.value && typeof result.value === 'object' && result.value.ok === false);
+        if (!isErr && !payloadFailed) {
+          state.recordToolOutcome(agent.id, false, { resetWindow: true });
+          return downstream;
+        }
+        if (typeof errCode === 'string' && CONSULT_GATE_REASONS.has(errCode)) {
+          return downstream;
+        }
+        if (shouldEnableAdvise(agent) && !session.advisorUnavailableThisTurn) {
+          state.markAdvisorUnavailable(agent.id);
+          const notice = buildReminderNotice(
+            'Advisor consultation unavailable — continue directly',
+            'Advisor unavailable: the synchronous consultation failed. Do not retry the advisor in this turn; proceed directly on your current Executor model using observed tool output, or clearly report the blocker to the user if you cannot converge.',
+          );
+          return appendNotice(downstream, notice);
+        }
         return downstream;
       }
-    }
 
-    if (exec?.name === CONSULT_TOOL_NAME) {
-      const errCode = result?.value && typeof result.value === 'object' ? result.value.error : undefined;
-      const payloadFailed = Boolean(result?.value && typeof result.value === 'object' && result.value.ok === false);
-      if (!isErr && !payloadFailed) {
-        state.recordToolOutcome(agent.id, false, { resetWindow: true });
+      if (SUBAGENT_TOOL_SET.has(exec?.name)) {
+        const isAdvisorCall = isAdvisorSubagentExec(exec, session, rules);
+        if (!isErr) {
+          state.recordToolOutcome(agent.id, false, { resetWindow: isAdvisorCall });
+          return downstream;
+        }
+        // Only trigger advisor-unavailable degradation when the failed subagent targeted the Strong
+        // advisor (not e.g. an Explorer or Executor-inherited subagent).
+        if (shouldEnableAdvise(agent) && !session.advisorUnavailableThisTurn && isAdvisorCall) {
+          state.markAdvisorUnavailable(agent.id);
+          const notice = buildReminderNotice(
+            'Advisor subagent unavailable — continue directly',
+            'Advisor unavailable: the delegated subagent call failed. Do not retry the advisor subagent in this turn; proceed directly on your current Executor model using observed tool output, or clearly report the blocker to the user if you cannot converge.',
+          );
+          return appendNotice(downstream, notice);
+        }
         return downstream;
       }
-      if (typeof errCode === 'string' && CONSULT_GATE_REASONS.has(errCode)) {
+
+      const {
+        consecutiveToolErrors,
+        recentErrorCount,
+        executeToolSteps,
+        executeHadMutation,
+      } = state.recordToolOutcome(agent.id, isErr, { mutated: isMutatingToolName(exec?.name) });
+
+      if (
+        !shouldEnableAdvise(agent)
+        || session.nativePlanActive
+        || session.phase !== 'execute'
+        || session.advisorUnavailableThisTurn
+      ) {
         return downstream;
       }
-      if (shouldEnableAdvise(agent) && !session.advisorUnavailableThisTurn) {
-        state.markAdvisorUnavailable(agent.id);
-        const notice = buildReminderNotice(
-          'Advisor consultation unavailable — continue directly',
-          'Advisor unavailable: the synchronous consultation failed. Do not retry the advisor in this turn; proceed directly on your current Executor model using observed tool output, or clearly report the blocker to the user if you cannot converge.',
-        );
-        return appendNotice(downstream, notice);
-      }
-      return downstream;
-    }
 
-    if (SUBAGENT_TOOL_SET.has(exec?.name)) {
-      const isAdvisorCall = isAdvisorSubagentExec(exec, session, rules);
-      if (!isErr) {
-        state.recordToolOutcome(agent.id, false, { resetWindow: isAdvisorCall });
+      if (typeof state.isAdvisorBudgetExhausted === 'function' && state.isAdvisorBudgetExhausted(agent.id, rules)) {
         return downstream;
       }
-      // Only trigger advisor-unavailable degradation when the failed subagent targeted the Strong
-      // advisor (not e.g. an Explorer or Executor-inherited subagent).
-      if (shouldEnableAdvise(agent) && !session.advisorUnavailableThisTurn && isAdvisorCall) {
-        state.markAdvisorUnavailable(agent.id);
-        const notice = buildReminderNotice(
-          'Advisor subagent unavailable — continue directly',
-          'Advisor unavailable: the delegated subagent call failed. Do not retry the advisor subagent in this turn; proceed directly on your current Executor model using observed tool output, or clearly report the blocker to the user if you cannot converge.',
-        );
-        return appendNotice(downstream, notice);
+
+      const isOscillatingFailure = isErr && recentErrorCount >= 3;
+      const isConsecutiveFailure = isErr && consecutiveToolErrors >= 2;
+      const shouldNudgeError = (isConsecutiveFailure || isOscillatingFailure) && !session.adviseNudgedThisStreak;
+      const shouldNudgePeriodic = !shouldNudgeError
+        && !isErr
+        && rules.periodicReviewSteps > 0
+        && executeHadMutation
+        && executeToolSteps >= rules.periodicReviewSteps;
+
+      if (!shouldNudgeError && !shouldNudgePeriodic) {
+        return downstream;
       }
-      return downstream;
-    }
 
-    const {
-      consecutiveToolErrors,
-      recentErrorCount,
-      executeToolSteps,
-      executeHadMutation,
-    } = state.recordToolOutcome(agent.id, isErr, { mutated: isMutatingToolName(exec?.name) });
+      const consult = readConsultCapability(agent);
+      if (consult) {
+        const consultRef = consult.viaPtc ? `\`${consult.tool}\` (via \`run_code\`)` : `\`${consult.tool}\``;
+        if (shouldNudgeError) {
+          state.markAdviseNudged(agent.id);
+          const cause = isConsecutiveFailure
+            ? `You have hit ${consecutiveToolErrors} consecutive tool errors without converging.`
+            : `You have hit ${recentErrorCount} tool failures across your last 6 tool calls (possible edit-test oscillation).`;
+          const notice = buildReminderNotice(
+            isConsecutiveFailure
+              ? 'Consecutive tool errors — consider consulting advisor'
+              : 'Repeated tool failures — consider consulting advisor',
+            `${cause} Pause before guessing again: call ${consultRef} with one precise question (it already sees the error trace in this conversation and replies synchronously under 300 words).`,
+          );
+          return appendNotice(downstream, notice);
+        }
+        if (shouldNudgePeriodic) {
+          state.resetPeriodicReviewCounter(agent.id);
+          const notice = buildReminderNotice(
+            'Periodic review checkpoint — optional advisor check',
+            `Checkpoint: you have executed ${executeToolSteps} tool steps with workspace changes since the last review. If the task is non-trivial or nearing handoff, consider calling ${consultRef} for a quick synchronous progress/requirement sanity check; skip if progress is straightforward.`,
+          );
+          return appendNotice(downstream, notice);
+        }
+      }
 
-    if (
-      !shouldEnableAdvise(agent)
-      || session.nativePlanActive
-      || session.phase !== 'execute'
-      || session.advisorUnavailableThisTurn
-    ) {
-      return downstream;
-    }
+      const subagent = readSubagentCapability(agent);
+      if (!subagent?.supportsExplicitModel) return downstream;
+      const strong = resolveStrongWithEffort(session, rules);
+      if (!strong) return downstream;
+      if (!isRouteAllowed(strong, readAllowedRoutes(agent), readCurrentRoute(agent, session))) {
+        return downstream;
+      }
 
-    if (typeof state.isAdvisorBudgetExhausted === 'function' && state.isAdvisorBudgetExhausted(agent.id, rules)) {
-      return downstream;
-    }
+      const preferredTool = shouldPreferForkAdvisor(agent, subagent) && subagent.forkTool
+        ? subagent.forkTool
+        : subagent.tool;
+      const target = formatSubagentTarget(subagent, strong, preferredTool);
 
-    const isOscillatingFailure = isErr && recentErrorCount >= 3;
-    const isConsecutiveFailure = isErr && consecutiveToolErrors >= 2;
-    const shouldNudgeError = (isConsecutiveFailure || isOscillatingFailure) && !session.adviseNudgedThisStreak;
-    const shouldNudgePeriodic = !shouldNudgeError
-      && !isErr
-      && rules.periodicReviewSteps > 0
-      && executeHadMutation
-      && executeToolSteps >= rules.periodicReviewSteps;
-
-    if (!shouldNudgeError && !shouldNudgePeriodic) {
-      return downstream;
-    }
-
-    const consult = readConsultCapability(agent);
-    if (consult) {
-      const consultRef = consult.viaPtc ? `\`${consult.tool}\` (via \`run_code\`)` : `\`${consult.tool}\``;
       if (shouldNudgeError) {
         state.markAdviseNudged(agent.id);
         const cause = isConsecutiveFailure
           ? `You have hit ${consecutiveToolErrors} consecutive tool errors without converging.`
           : `You have hit ${recentErrorCount} tool failures across your last 6 tool calls (possible edit-test oscillation).`;
+        const briefHint = preferredTool === 'subagent_fork'
+          ? 'Ask the read-only advisor (reply under 300 words, no edits) to diagnose the root cause from the forked trace and propose concrete verification steps.'
+          : 'Send a concise brief (observed error, what you already tried, relevant file paths) and instruct the advisor to stay read-only and reply under 300 words.';
         const notice = buildReminderNotice(
           isConsecutiveFailure
-            ? 'Consecutive tool errors — consider consulting advisor'
-            : 'Repeated tool failures — consider consulting advisor',
-          `${cause} Pause before guessing again: call ${consultRef} with one precise question (it already sees the error trace in this conversation and replies synchronously under 300 words).`,
+            ? 'Consecutive tool errors — consider escalating via subagent'
+            : 'Repeated tool failures — consider escalating via subagent',
+          `${cause} Pause before guessing again: dispatch ${target}. ${briefHint}`,
         );
         return appendNotice(downstream, notice);
       }
+
       if (shouldNudgePeriodic) {
         state.resetPeriodicReviewCounter(agent.id);
         const notice = buildReminderNotice(
           'Periodic review checkpoint — optional advisor check',
-          `Checkpoint: you have executed ${executeToolSteps} tool steps with workspace changes since the last review. If the task is non-trivial or nearing handoff, consider calling ${consultRef} for a quick synchronous progress/requirement sanity check; skip if progress is straightforward.`,
+          `Checkpoint: you have executed ${executeToolSteps} tool steps with workspace changes since the last review. If the task is non-trivial or nearing handoff, consider dispatching ${target} for a brief read-only progress/requirement check (under 300 words, no edits); skip if progress is straightforward.`,
         );
         return appendNotice(downstream, notice);
       }
-    }
 
-    const subagent = readSubagentCapability(agent);
-    if (!subagent?.supportsExplicitModel) return downstream;
-    const strong = resolveStrongWithEffort(session, rules);
-    if (!strong) return downstream;
-    if (!isRouteAllowed(strong, readAllowedRoutes(agent), readCurrentRoute(agent, session))) {
+      return downstream;
+    } catch {
       return downstream;
     }
-
-    const preferredTool = shouldPreferForkAdvisor(agent, subagent) && subagent.forkTool
-      ? subagent.forkTool
-      : subagent.tool;
-    const target = formatSubagentTarget(subagent, strong, preferredTool);
-
-    if (shouldNudgeError) {
-      state.markAdviseNudged(agent.id);
-      const cause = isConsecutiveFailure
-        ? `You have hit ${consecutiveToolErrors} consecutive tool errors without converging.`
-        : `You have hit ${recentErrorCount} tool failures across your last 6 tool calls (possible edit-test oscillation).`;
-      const briefHint = preferredTool === 'subagent_fork'
-        ? 'Ask the read-only advisor (reply under 300 words, no edits) to diagnose the root cause from the forked trace and propose concrete verification steps.'
-        : 'Send a concise brief (observed error, what you already tried, relevant file paths) and instruct the advisor to stay read-only and reply under 300 words.';
-      const notice = buildReminderNotice(
-        isConsecutiveFailure
-          ? 'Consecutive tool errors — consider escalating via subagent'
-          : 'Repeated tool failures — consider escalating via subagent',
-        `${cause} Pause before guessing again: dispatch ${target}. ${briefHint}`,
-      );
-      return appendNotice(downstream, notice);
-    }
-
-    if (shouldNudgePeriodic) {
-      state.resetPeriodicReviewCounter(agent.id);
-      const notice = buildReminderNotice(
-        'Periodic review checkpoint — optional advisor check',
-        `Checkpoint: you have executed ${executeToolSteps} tool steps with workspace changes since the last review. If the task is non-trivial or nearing handoff, consider dispatching ${target} for a brief read-only progress/requirement check (under 300 words, no edits); skip if progress is straightforward.`,
-      );
-      return appendNotice(downstream, notice);
-    }
-
-    return downstream;
   }
 
   /**
    * Structured availability check for advisor escalation, returning `{ available, reason }`.
    */
   function getAdvisorAvailability(agent) {
-    if (!agent?.id) return { available: false, reason: 'session_unavailable' };
-    const rules = getRules();
-    if (!rules.executorProvider || !rules.executorModel) {
-      return { available: false, reason: 'executor_unset' };
-    }
-    const session = state.getSession(agent.id);
-    if (!isStrongDistinctFromExecutor(session, rules)) {
-      return { available: false, reason: 'same_as_executor' };
-    }
-    const strong = resolveStrongWithEffort(session, rules);
-    if (!strong) {
-      return { available: false, reason: 'no_strong_target' };
-    }
-    if (typeof state.isAdvisorBudgetExhausted === 'function' && state.isAdvisorBudgetExhausted(agent.id, rules)) {
-      return { available: false, reason: 'budget_exhausted' };
-    }
+    try {
+      if (!agent?.id) return { available: false, reason: 'session_unavailable' };
+      const rules = getRules();
+      if (!rules.executorProvider || !rules.executorModel) {
+        return { available: false, reason: 'executor_unset' };
+      }
+      const session = state.getSession(agent.id);
+      if (!isStrongDistinctFromExecutor(session, rules)) {
+        return { available: false, reason: 'same_as_executor' };
+      }
+      const strong = resolveStrongWithEffort(session, rules);
+      if (!strong) {
+        return { available: false, reason: 'no_strong_target' };
+      }
+      if (typeof state.isAdvisorBudgetExhausted === 'function' && state.isAdvisorBudgetExhausted(agent.id, rules)) {
+        return { available: false, reason: 'budget_exhausted' };
+      }
 
-    const consultAvail = getConsultAvailability(agent, { ignorePhase: true });
-    const subagent = readSubagentCapability(agent);
-    const executeRoute = rules.executorProvider && rules.executorModel
-      ? { provider: rules.executorProvider, model: rules.executorModel }
-      : readCurrentRoute(agent, session);
-    const subagentAvailable = Boolean(
-      subagent?.supportsExplicitModel
-      && isRouteAllowed(strong, readAllowedRoutes(agent), executeRoute),
-    );
+      const consultAvail = getConsultAvailability(agent, { ignorePhase: true });
+      const subagent = readSubagentCapability(agent);
+      const executeRoute = rules.executorProvider && rules.executorModel
+        ? { provider: rules.executorProvider, model: rules.executorModel }
+        : readCurrentRoute(agent, session);
+      const subagentAvailable = Boolean(
+        subagent?.supportsExplicitModel
+        && isRouteAllowed(strong, readAllowedRoutes(agent), executeRoute),
+      );
 
-    if (consultAvail.available || subagentAvailable) {
-      return { available: true, reason: 'ok' };
-    }
+      if (consultAvail.available || subagentAvailable) {
+        return { available: true, reason: 'ok' };
+      }
 
-    if (!subagent) {
-      return { available: false, reason: 'no_subagent_tool' };
+      if (!subagent) {
+        return { available: false, reason: 'no_subagent_tool' };
+      }
+      if (!subagent.supportsExplicitModel) {
+        return { available: false, reason: 'no_explicit_model' };
+      }
+      return { available: false, reason: 'not_in_allowlist' };
+    } catch {
+      return { available: false, reason: 'availability_error' };
     }
-    if (!subagent.supportsExplicitModel) {
-      return { available: false, reason: 'no_explicit_model' };
-    }
-    return { available: false, reason: 'not_in_allowlist' };
   }
 
   /**

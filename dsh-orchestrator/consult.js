@@ -525,7 +525,6 @@ export function createConsultTool({
               error: `max_tokens_exhausted (${maxOut}): reasoning consumed output budget before text reply`,
             };
           }
-          state.markAdvisorUnavailable(agent.id);
           return { ok: false, error: 'empty_response' };
         }
 
@@ -553,7 +552,6 @@ export function createConsultTool({
         if (isAbortLike(error, exec?.signal)) {
           throw error;
         }
-        state.markAdvisorUnavailable(agent.id);
         const message = error instanceof Error ? error.message : String(error);
         logger?.warn?.(`orchestrator: ask_advisor failed for ${agent?.id}: ${message}`);
         return { ok: false, error: message };
