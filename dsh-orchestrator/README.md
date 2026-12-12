@@ -18,8 +18,11 @@
    - **缓存无损动态注入**：优先通过宿主 `systemPrompt.context({ required: true })`（runtime-context snapshot，仅在变化时追加到历史尾部）注入顾问与子代理选模指引，既在 `includeRuntimeContext: false` 部署下保持生效，又避免重写 node 0 击穿主模型 Prompt Cache；
    - **结构化只读顾问契约**：要求顾问区分事实和假设、主动寻找反证；证据不足时提出能区分不同解释的最小验证步骤。回复限 300 词以内，执行者以实测结果为准；
    - **修复轮次提醒**：同一用户回合内，两轮编辑后相关前台验证均失败则提醒求助。读取、搜索和普通工具报错提醒不清除验证记录；未重新编辑的重跑不累计。提醒只消费命中的失败记录，咨询成功或切换阶段会重置全部轮次。
-     - 按工作目录、运行器、任务和模块区分验证。支持 Maven、Gradle 及 Wrapper，以及 Node.js、Python、Go、Rust、.NET 和 Make 的常见命令。识别简单环境变量前缀、`cd … &&`、包管理器目录参数和尾部 `2>&1`；不推断管道、任意组合命令或后台任务的结果。
-     - 同一目标加 `pytest -k`、Maven `-Dtest=` 或 Gradle `--tests` 缩小范围后仍失败，可与此前未筛选的失败关联。通过仅清除精确匹配的记录，单测通过不会清除整组失败。
+     - **编辑判定**：具名编辑工具（`edit` / `write` / `apply_patch` / `str_replace_editor` 的写操作，`view` 除外）与文件写入类 shell 命令（`sed -i`、`perl -i`、`git apply|checkout|restore|stash` 等、`cp` / `mv` / `rm` / `touch` / `tee` / 重定向写文件）均计入一轮编辑。**验证命令优先**：能被识别为验证命令的调用（含 `npm run build`、`go build` 等会产出构建物的任务）只记检查结果，不计为编辑，避免构建产物自己武装它要验证的那一轮。
+     - 按工作目录、运行器、任务和模块区分验证。支持 Maven、Gradle 及 Wrapper，以及 Node.js、Python、Go、Rust、.NET 和 Make 的常见命令。识别简单环境变量前缀、`cd … &&`、包管理器目录参数、`npx` / `bunx` / `python -m` 前缀和尾部 `2>&1`；不推断管道、组合命令或后台任务的结果。
+     - 同一目标加 `pytest -k`（含 `-k=x`、`-k"x"` 写法）、Maven `-Dtest=` 或 Gradle `--tests` 缩小范围后仍失败，可与此前未筛选的失败关联。通过仅清除精确匹配的记录，单测通过不会清除整组失败。
+     - 沙箱拒绝与沙箱运行器自身失败（`sandbox.denied` / `sandbox.runnerFailed`）不计为验证失败：命令并未真正执行，不应据此建议更换思路。
+     - **已知边界**：通过脚本或解释器写文件（如 `node fix.js`、`python gen.py`）无法静态判定，不计入编辑。
    - **振荡检测 + 可选步数检查点 + 故障静默降级**：除连续 2 次非人为工具报错外，额外捕获最近 6 次工具调用 ≥3 次失败的“改-测振荡”循环；`ask_advisor` 可用时提醒优先推荐同步咨询，不可用时回退 `subagent`；支持可选 `periodicReviewSteps`（默认 `0` 关闭）；顾问调用自身失败时注入降级提醒并停止本回合重复重试；
    - **角色分账与软预算护栏**：监听 `assistant/message` 与 `ask_advisor` 的 `usage` 按角色（`planner` / `executor` / `advisor` / `explorer`）汇总步数、Token 与缓存命中；支持可选 `advisorMaxCallsPerSession` 与 `advisorBudgetTokens` 软上限，超额后暂停自动提醒与同步咨询并在 Dock 精准提示原因。
 

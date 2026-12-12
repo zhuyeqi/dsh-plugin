@@ -1,5 +1,14 @@
 import { posix, win32 } from 'node:path';
 
+/** Runners whose commands never count as an edit even when they redirect output. */
+const CHECK_RUNNERS = /^(?:npm|pnpm|yarn|bun|node|deno|go|cargo|mvn|mvnw|gradle|gradlew|python3?|pytest|uv|poetry|make|dotnet|npx|bunx|tsc|eslint|jest|vitest)$/;
+
+/** File-writing commands; a miss here only skips a nudge, never a real check. */
+const WRITE_RUNNERS = /^(?:cp|mv|rm|rmdir|mkdir|touch|tee|ln|install|patch|dd|truncate|sed|perl|ruby)$/;
+
+/** Git subcommands that rewrite working-tree files. */
+const GIT_WRITE_SUBCOMMANDS = /^(?:apply|am|checkout|restore|reset|stash|merge|rebase|cherry-pick|revert|clean|mv|rm|switch|pull)$/;
+
 const SIMPLE_CHECKS = [
   /^node\s+(?:--test|(?:\.\/)?tests?\/run-tests\.[cm]?js)(?:\s|$)/,
   /^(?:(?:npx|bunx)\s+)?(?:jest|vitest|tsc|eslint)(?:\s|$)/,
@@ -116,6 +125,8 @@ export function verificationKeys(shell, cwd, raw) {
     } else if (pytest && arg.startsWith('-k=')) {
       if (arg.length <= 3) return null;
       selectors.push('-k', arg.slice(3));
+    } else if (pytest && /^-k./.test(arg)) {
+      selectors.push('-k', arg.slice(2));
     } else if (isGradle && arg.startsWith('--tests=')) {
       if (arg.length <= 8) return null;
       selectors.push('--tests', arg.slice(8));
@@ -128,4 +139,39 @@ export function verificationKeys(shell, cwd, raw) {
   }
   const broad = JSON.stringify(base);
   return selectors.length ? { check: JSON.stringify([...base, ...selectors]), broad } : { check: broad };
+}
+
+/**
+ * Whether a successful foreground shell command changed files, so it counts as a repair round.
+ * A verification command is never an edit: it is recorded as a check instead, which keeps a
+ * build that writes artifacts from arming the very edit it is verifying. A miss only skips a
+ * nudge; an arbitrary script that writes files cannot be told apart statically.
+ */
+export function isWriteCommand(shell, cwd, raw) {
+  if (typeof raw !== 'string' || typeof cwd !== 'string' || !cwd) return false;
+  if (verificationKeys(shell, cwd, raw)) return false;
+  let command = raw.trim();
+  const cd = /^cd[ \t]+(?:"([^"]+)"|'([^']+)'|([\w./@~:\\-]+))[ \t]*&&[ \t]*/.exec(command);
+  if (cd) {
+    // Only a literal target is trusted; an expanded one hides where the command ran.
+    if (/[`$\n\r]/.test(cd[1] ?? cd[2] ?? cd[3])) return false;
+    command = command.slice(cd[0].length);
+  }
+  command = command.replace(/^(?:[A-Za-z_]\w*=(?:[\w./:@+-]+|"[^"]*"|'[^']*')[ \t]+)+/, '');
+  // A compound command mixes concerns; only a single simple command is attributed.
+  if (/[;&|`\n]/.test(command)) return false;
+  const words = command.match(/"[^"]*"|'[^']*'|[^\s'"]+/g);
+  if (!words) return false;
+  const args = words.map(word => word.replace(/^(['"])(.*)\1$/, '$2'));
+  const runner = args[0];
+  if (!runner) return false;
+  if (/^git$/.test(runner)) return GIT_WRITE_SUBCOMMANDS.test(args[1] ?? '');
+
+  // Redirection writes a file, but a build/test runner owns its own output files.
+  const redirects = /(^|[^0-9&])>>?(?!&)/.test(command);
+  if (redirects) return !CHECK_RUNNERS.test(runner);
+
+  if (!WRITE_RUNNERS.test(runner)) return false;
+  if (/^(?:sed|perl|ruby)$/.test(runner)) return args.slice(1).some(arg => /^-[a-zA-Z]*i/.test(arg));
+  return true;
 }

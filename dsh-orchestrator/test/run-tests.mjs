@@ -3328,6 +3328,9 @@ async function runTests() {
       ['python3 -m pytest tests/auth.py', 'pytest tests/auth.py'],
       ['pytest tests/auth.py', 'pytest tests/auth.py -k test_login'],
       ['pytest tests/auth.py', 'pytest tests/auth.py -k="test_login"'],
+      ['pytest tests/auth.py -k test_login', 'pytest tests/auth.py -k="test_login"'],
+      ['pytest tests/auth.py -k test_login', 'pytest tests/auth.py -k=test_login'],
+      ['pytest tests/auth.py -k test_login', "pytest tests/auth.py -k'test_login'"],
       ['uv run pytest'], ['poetry run pytest'], ['python -m pytest'],
       ['go vet ./...'], ['go test ./...'], ['go build ./...'],
       ['RUST_BACKTRACE=1 cargo test', 'cargo test'], ['cargo clippy'], ['cargo check'], ['cargo build'],
@@ -3398,7 +3401,36 @@ async function runTests() {
     await post('str_replace_editor', undefined, { arguments: { command: 'insert', path: '/project/a.js' } });
     assert.match(await check('npx vitest run'), /same verification/);
 
+    // A shell that writes files counts as an edit, but a check or build never arms itself.
+    for (const shellEdit of ['sed -i s/a/b/ f.js', 'git apply changes.patch', 'cp a.js b.js', 'echo hi > f.txt']) {
+      state.onNewUserTurn(agent.id);
+      await post('bash', { isError: false, value: { kind: 'foreground', cwd: '/project', exitCode: 0 } }, {
+        arguments: { command: shellEdit },
+      });
+      assert.equal(await check('node --test'), undefined, `${shellEdit} records the first failure`);
+      await post('bash', { isError: false, value: { kind: 'foreground', cwd: '/project', exitCode: 0 } }, {
+        arguments: { command: shellEdit },
+      });
+      assert.match(await check('node --test'), /same verification/, `${shellEdit} counts as an edit`);
+    }
+    for (const notAnEdit of ['npm run build', 'go build ./...', 'sed -n 1,5p f.js', 'cat f.js', 'git status']) {
+      state.onNewUserTurn(agent.id);
+      for (let round = 0; round < 2; round++) {
+        await post('bash', { isError: false, value: { kind: 'foreground', cwd: '/project', exitCode: 0 } }, {
+          arguments: { command: notAnEdit },
+        });
+        assert.equal(await check('node --test'), undefined, `${notAnEdit} never arms a round`);
+      }
+    }
+    state.onNewUserTurn(agent.id);
+    await post('bash', { isError: false, value: { kind: 'foreground', cwd: '/project', exitCode: 1 } }, {
+      arguments: { command: 'sed -i s/a/b/ f.js' },
+    });
+    assert.equal(await check('node --test'), undefined, 'a failed shell edit does not arm a round');
+
+    state.onNewUserTurn(agent.id);
     rules.advisorConsultTool = false;
+    await post('edit');
     assert.equal(await check('node --test'), undefined);
     await post('edit', { isError: true, error: { code: 'APPROVAL_REJECTED' } });
     assert.equal(await check('node --test'), undefined);

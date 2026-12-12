@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { inspectSessionContext, resolveStrongTarget } from './router.js';
 import { isSupportedMainPreset } from './state.js';
 import { CONSULT_GATE_REASONS, CONSULT_TOOL_NAME } from './consult.js';
-import { verificationKeys } from './verification.js';
+import { isWriteCommand, verificationKeys } from './verification.js';
 
 /** Delegation tool names DSH ships (`toolName` of `@deepseek-ai/dsh-tool-subagent`). */
 const SUBAGENT_TOOL_NAMES = ['subagent', 'subagent_fork'];
@@ -743,7 +743,13 @@ export function createAdviseController({
     if (value?.kind !== 'foreground' || value.timedOut || value.aborted || value.signal || value.stopped
         || value.sandbox?.denied || value.sandbox?.runnerFailed
         || !Number.isInteger(value.exitCode) || value.exitCode < 0 || value.exitCode >= 126) return false;
-    const keys = verificationKeys(exec.name, value.cwd, parseToolArgs(exec)?.command);
+    const command = parseToolArgs(exec)?.command;
+    const keys = verificationKeys(exec.name, value.cwd, command);
+    // A shell that writes files counts as an edit only when it is not itself a check, so a
+    // build that emits artifacts cannot arm the very round it is verifying.
+    if (!keys && value.exitCode === 0 && isWriteCommand(exec.name, value.cwd, command)) {
+      return state.recordRepairStep(exec.agent.id, { edited: true });
+    }
     return keys && state.recordRepairStep(exec.agent.id, { ...keys, passed: value.exitCode === 0 });
   }
 
