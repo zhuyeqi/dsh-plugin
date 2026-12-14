@@ -245,6 +245,7 @@ export function createAdviseController({
   getSubagents = undefined,
   getLlm = undefined,
   isConsultToolRegistered = undefined,
+  isConsultToolAdmitted = undefined,
   getSubagentAllowedRoutes = undefined,
   hasModelInfo = undefined,
   resolveConcreteEffort = undefined,
@@ -559,12 +560,17 @@ export function createAdviseController({
     try {
       if (!agent?.id) return false;
       const rules = getRules();
-      if (!rules.enabled || !rules.advisorConsultTool) return false;
-      if (!rules.executorProvider || !rules.executorModel) return false;
+      if (!rules.enabled || !rules.advisorConsultTool || !rules.executorProvider || !rules.executorModel) {
+        admittedConsultSessions.delete(agent.id);
+        return false;
+      }
       if (agent?.session?.header?.origin === 'subagent') return false;
       const session = state.getSession(agent.id);
       if (!session || session.isSubagent) return false;
-      if (!isSupportedMainPreset(session.agentPreset)) return false;
+      if (!isSupportedMainPreset(session.agentPreset) || !isStrongDistinctFromExecutor(session, rules)) {
+        admittedConsultSessions.delete(agent.id);
+        return false;
+      }
 
       if (
         session.locked
@@ -589,7 +595,7 @@ export function createAdviseController({
     }
   }
 
-  function readConsultCapability(agent, { scope = undefined, toolSet = undefined } = {}) {
+  function readConsultCapability(agent, { scope = undefined, toolSet = undefined, toolStep = undefined } = {}) {
     try {
       const avail = getConsultAvailability(agent);
       if (!avail.available) return null;
@@ -597,6 +603,19 @@ export function createAdviseController({
       if (typeof tools?.get !== 'function') return null;
       const effectiveScope = scope ?? agent;
       const session = agent?.id ? state.getSession(agent.id) : undefined;
+      const stepDecls = Array.isArray(toolStep?.declarations) ? toolStep.declarations : null;
+      if (stepDecls) {
+        if (stepDecls.some((d) => d?.name === CONSULT_TOOL_NAME)) {
+          return { tool: CONSULT_TOOL_NAME, viaPtc: isPtcPresetAgent(agent, session) };
+        }
+        if (stepDecls.some((d) => d?.name === 'run_code')) {
+          const admitted = typeof isConsultToolAdmitted === 'function'
+            ? isConsultToolAdmitted(agent)
+            : (typeof isConsultToolRegistered === 'function' && isConsultToolRegistered());
+          if (admitted) return { tool: CONSULT_TOOL_NAME, viaPtc: true };
+        }
+        return null;
+      }
       const directDef = toolSet !== undefined
         ? tools.get(CONSULT_TOOL_NAME, effectiveScope, toolSet)
         : tools.get(CONSULT_TOOL_NAME, effectiveScope);
@@ -606,7 +625,10 @@ export function createAdviseController({
       const runCodeDef = toolSet !== undefined
         ? tools.get('run_code', effectiveScope, toolSet)
         : tools.get('run_code', effectiveScope);
-      if (runCodeDef && typeof isConsultToolRegistered === 'function' && isConsultToolRegistered()) {
+      const admitted = typeof isConsultToolAdmitted === 'function'
+        ? isConsultToolAdmitted(agent)
+        : (typeof isConsultToolRegistered === 'function' && isConsultToolRegistered());
+      if (runCodeDef && admitted) {
         return { tool: CONSULT_TOOL_NAME, viaPtc: true };
       }
       return null;
@@ -618,6 +640,14 @@ export function createAdviseController({
   function renderAdviseSection(agent, asmCtx = undefined, precheckedSubagent = undefined) {
     if (!shouldEnableAdvise(agent)) return '';
     const rules = getRules();
+    const stepModel = asmCtx?.modelSelection;
+    if (
+      stepModel?.provider
+      && stepModel?.model
+      && (stepModel.provider !== rules.executorProvider || stepModel.model !== rules.executorModel)
+    ) {
+      return '';
+    }
     const session = state.getSession(agent.id);
     const strong = resolveStrongWithEffort(session, rules);
     if (!strong) return '';
@@ -625,6 +655,7 @@ export function createAdviseController({
     const consultTool = readConsultCapability(agent, {
       scope: asmCtx?.scope,
       toolSet: asmCtx?.toolSet,
+      toolStep: asmCtx?.toolStep,
     });
 
     const subagent = precheckedSubagent !== undefined

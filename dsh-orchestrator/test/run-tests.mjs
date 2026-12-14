@@ -1,5 +1,5 @@
 /**
- * Automated unit + mock-DSH 0.2.x + real SessionStore integration tests for dsh-orchestrator (v0.6.0).
+ * Automated unit + mock-DSH 0.2.x + real SessionStore integration tests for dsh-orchestrator (v0.7.0).
  * Run: node test/run-tests.mjs
  */
 
@@ -4335,6 +4335,260 @@ async function runTests() {
     sPlan.phase = 'idle';
     sPlan.activeTarget = { provider: 'strong', model: 'r1', role: 'planner' };
     assert.equal(planCtrl.shouldAdmitConsultTool(planAgent), false, 'hides ask_advisor when routed back to Strong fallback');
+  });
+
+  await test('DSH 0.3.0-rc.1 tools.include() per-Agent ask_advisor gating & sessionProjections.getProjections', async () => {
+    const tmpHome = mkdtempSync(join(tmpdir(), 'dsh-orch-030-'));
+    const prevStateFile = process.env.DSH_ORCHESTRATOR_STATE_FILE;
+    process.env.DSH_ORCHESTRATOR_STATE_FILE = join(tmpHome, 'state.json');
+    const disposers = [];
+    try {
+      const { apply } = await import('../index.js');
+      const includedRegistries = [];
+      let legacyRegisterCalls = 0;
+      let getProjectionsCalls = 0;
+      let snapshotCalls = 0;
+      let projectionStopped = false;
+      let tokenMeterCalls = 0;
+      const contextDescriptors = [];
+      const listeners = new Map();
+      const routes = new Map();
+      let planModeActive = false;
+      let consultEnabled = true;
+      let adviseEnabled = true;
+
+      const mainAgent = makeDsh02Agent('main-030', { provider: 'strong', model: 'm4', agentPreset: 'standard' });
+      const subAgent = makeDsh02Agent('sub-030', {
+        provider: 'fast',
+        model: 'flash',
+        origin: 'subagent',
+        parentSession: 'main-030',
+      });
+
+      const liveAgents = new Map([
+        [mainAgent.id, mainAgent],
+        [subAgent.id, subAgent],
+      ]);
+
+      const emitSessionEvent = (sessionObj, event) => {
+        for (const fn of listeners.get('session/event') || []) fn(sessionObj, event);
+      };
+
+      const toolsSvc = {
+        include(reg) {
+          includedRegistries.push(reg);
+          return () => {
+            const idx = includedRegistries.indexOf(reg);
+            if (idx >= 0) includedRegistries.splice(idx, 1);
+          };
+        },
+        register() {
+          legacyRegisterCalls += 1;
+          return () => {};
+        },
+        get(name, scope) {
+          for (const reg of includedRegistries) {
+            const found = reg.get(name, scope);
+            if (found) return found;
+          }
+          return undefined;
+        },
+        getAll(scope) {
+          return includedRegistries.flatMap((reg) => reg.getAll(scope));
+        },
+      };
+
+      const scopedPlanMode = {
+        get: () => ({ active: planModeActive }),
+        set: (_agent, active) => {
+          planModeActive = Boolean(active);
+          emitSessionEvent(mainAgent.session, { type: 'plan/mode', data: { active: planModeActive } });
+          return 'committed';
+        },
+      };
+
+      const services = {
+        tools: toolsSvc,
+        systemPrompt: {
+          context: (desc) => {
+            contextDescriptors.push(desc);
+            return () => {};
+          },
+          section: () => () => {},
+        },
+        llm: {
+          resolveModelInfo: async () => ({
+            inputModalities: ['text'],
+            context: { contextWindow: 128_000 },
+            reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] },
+          }),
+          stream: () => (async function* () {})(),
+        },
+        agents: {
+          get: (id) => liveAgents.get(id),
+          list: () => [...liveAgents.values()],
+        },
+        // Preset-isolated planMode (root ctx.get('planMode') is absent in DSH 0.3.0-rc.1).
+        agentPresets: {
+          serviceFor: (agent, svcName) => (svcName === 'planMode' && agent === mainAgent ? scopedPlanMode : undefined),
+        },
+        sessionProjections: {
+          getProjections: (_session, keys) => {
+            getProjectionsCalls += 1;
+            if (Array.isArray(keys) && keys.includes('plan')) {
+              return { values: { plan: { active: planModeActive } }, meta: {} };
+            }
+            if (projectionStopped) {
+              return {
+                values: { contextPressure: { pressureTokens: 99_999 } },
+                meta: { contextPressure: { error: true } },
+                error: new Error('stopped'),
+              };
+            }
+            return { values: { contextPressure: { pressureTokens: 12_345 } } };
+          },
+          snapshot: () => {
+            snapshotCalls += 1;
+            return { values: { contextPressure: { pressureTokens: 99_999 } } };
+          },
+        },
+        tokenMeter: {
+          contextPressure: () => {
+            tokenMeterCalls += 1;
+            return { pressureTokens: 12_000 };
+          },
+        },
+        webServer: {
+          register(route) {
+            routes.set(route.path, route.handler);
+            return () => {};
+          },
+        },
+      };
+
+      const hostCtx = {
+        fiber: { entry: { options: { id: 'orchestrator' } } },
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+        get: (key) => services[key],
+        inject(deps, cb) {
+          if (deps.every((d) => services[d])) cb({ ...hostCtx, ...services });
+        },
+        effect(fn) {
+          const d = fn();
+          if (typeof d === 'function') disposers.push(d);
+          return d;
+        },
+        on(ev, fn) {
+          const list = listeners.get(ev) || [];
+          list.push(fn);
+          listeners.set(ev, list);
+          return () => {};
+        },
+      };
+
+      const cfg = {
+        enabled: true,
+        adviseEnabled: { get: () => adviseEnabled },
+        plannerProvider: 'strong',
+        plannerModel: 'm4',
+        executorProvider: 'fast',
+        executorModel: 'flash',
+        routeSubagents: true,
+        advisorConsultTool: { get: () => consultEnabled },
+      };
+
+      apply(hostCtx, cfg);
+      assert.equal(includedRegistries.length, 1, 'uses tools.include() when available');
+      assert.equal(legacyRegisterCalls, 0, 'does not fall back to removed tools.register(tool, { when })');
+      assert.equal(toolsSvc.getAll().map((t) => t.name).join(','), CONSULT_TOOL_NAME, 'unscoped view exposes ask_advisor');
+      const unscopedDef = toolsSvc.get(CONSULT_TOOL_NAME, undefined);
+      assert.equal(unscopedDef?.name, CONSULT_TOOL_NAME, 'unscoped get() returns ask_advisor');
+      assert.equal(unscopedDef?.host, 'independent', 'ask_advisor declares host: independent');
+      assert.equal(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), undefined, 'hidden before session enters execute phase');
+
+      for (const fn of listeners.get('agent/created') || []) {
+        await fn({ agent: mainAgent });
+        await fn({ agent: subAgent });
+      }
+      assert.ok(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), 'admits ask_advisor for main agent in execute phase');
+      assert.equal(toolsSvc.get(CONSULT_TOOL_NAME, subAgent), undefined, 'never exposes ask_advisor to subagent');
+      assert.ok(getProjectionsCalls > 0, 'reads contextPressure via getProjections()');
+      assert.equal(snapshotCalls, 0, 'does not call deprecated snapshot() when getProjections() exists');
+
+      // Stopped contextPressure projection falls back to tokenMeter instead of trusting stale values
+      projectionStopped = true;
+      for (const fn of listeners.get('agent/inbox/claimed') || []) {
+        fn({ agent: mainAgent, message: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] }, turn: 2 });
+      }
+      assert.ok(tokenMeterCalls > 0, 'falls back to tokenMeter when contextPressure projection stopped');
+      projectionStopped = false;
+
+      // Preset-isolated planMode works via agentPresets.serviceFor()
+      const rPlanOn = await mockHttpCall(routes, { method: 'POST', url: '/orchestrator/plan-mode', body: { sessionId: mainAgent.id, active: true } });
+      assert.equal(rPlanOn.status, 200);
+      assert.equal(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), undefined, 'hides ask_advisor in /plan');
+
+      const rPlanOff = await mockHttpCall(routes, { method: 'POST', url: '/orchestrator/plan-mode', body: { sessionId: mainAgent.id, active: false } });
+      assert.equal(rPlanOff.status, 200);
+      assert.ok(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), 'restores ask_advisor when leaving /plan');
+
+      // Mid-step plan/mode transition defers registry withdrawal until step/end so captured ToolStep cannot hit UNKNOWN_TOOL
+      for (const fn of listeners.get('agent/pre-step') || []) {
+        await fn({ agent: mainAgent, messages: [], turn: 2, step: 1 }, async () => ({ kind: 'enter', messages: [] }));
+      }
+      planModeActive = true;
+      emitSessionEvent(mainAgent.session, { type: 'plan/mode', data: { active: true } });
+      await flushMicrotasks();
+      assert.ok(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), 'keeps ask_advisor in registry while captured step is open');
+      emitSessionEvent(mainAgent.session, { type: 'step/end', data: {} });
+      await flushMicrotasks();
+      assert.equal(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), undefined, 'withdraws ask_advisor after step/end');
+      planModeActive = false;
+      emitSessionEvent(mainAgent.session, { type: 'plan/mode', data: { active: false } });
+      await flushMicrotasks();
+      assert.ok(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), 're-admits ask_advisor when idle outside /plan');
+
+      // refreshContext on a Strong-model step omits Executor advisor guidance
+      const strongStepPrompt = contextDescriptors[0].text({
+        agent: mainAgent,
+        modelSelection: { provider: 'strong', model: 'm4' },
+      });
+      assert.doesNotMatch(strongStepPrompt, /Senior Advisor Escalation/);
+
+      const rLock = await mockHttpCall(routes, { method: 'POST', url: '/orchestrator/session-lock', body: { sessionId: mainAgent.id, locked: true } });
+      assert.equal(rLock.status, 200);
+      assert.equal(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), undefined, 'hides ask_advisor when session is locked');
+
+      const rUnlock = await mockHttpCall(routes, { method: 'POST', url: '/orchestrator/session-lock', body: { sessionId: mainAgent.id, locked: false } });
+      assert.equal(rUnlock.status, 200);
+      assert.ok(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), 'restores ask_advisor on unlock');
+
+      // Disabling advisorConsultTool clears sticky admission so turning off adviseEnabled prevents stale re-admission
+      consultEnabled = false;
+      for (const fn of listeners.get('settings/document-updated') || []) fn('orchestrator');
+      assert.equal(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), undefined, 'immediately hides ask_advisor when disabled in settings');
+      adviseEnabled = false;
+      consultEnabled = true;
+      for (const fn of listeners.get('settings/document-updated') || []) fn('orchestrator');
+      await flushMicrotasks();
+      assert.equal(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), undefined, 'does not resurrect sticky admission when adviseEnabled is false');
+
+      adviseEnabled = true;
+      consultEnabled = true;
+      for (const fn of listeners.get('settings/document-updated') || []) fn('orchestrator');
+      await flushMicrotasks();
+      assert.ok(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), 're-admits ask_advisor when re-enabled in settings');
+
+      for (const fn of listeners.get('agent/disposed') || []) fn({ agent: mainAgent });
+      assert.equal(toolsSvc.get(CONSULT_TOOL_NAME, mainAgent), undefined, 'drops disposed agent from registry');
+    } finally {
+      for (const d of disposers) {
+        try { d(); } catch {}
+      }
+      if (prevStateFile === undefined) delete process.env.DSH_ORCHESTRATOR_STATE_FILE;
+      else process.env.DSH_ORCHESTRATOR_STATE_FILE = prevStateFile;
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 
   console.log(`\nAll ${passed} orchestrator test suites passed.`);

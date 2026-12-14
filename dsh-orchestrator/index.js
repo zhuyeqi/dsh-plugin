@@ -1,5 +1,5 @@
 /**
- * dsh-orchestrator — unified orchestration control plane for DeepSeek Harness 0.2.x.
+ * dsh-orchestrator — unified orchestration control plane for DeepSeek Harness 0.2.x / 0.3.x.
  *
  * Focused capabilities:
  * - Deterministic `/plan` fusion: Strong model inside `/plan`, Executor outside `/plan`
@@ -15,7 +15,7 @@ import { createOrchestratorState, resolveEffectiveRules } from './state.js';
 import { createStatePersistence, resolveDefaultStatePath } from './persistence.js';
 import { createRouter, findSessionEvent } from './router.js';
 import { createAdviseController, isToolResultError } from './advise.js';
-import { createConsultTool } from './consult.js';
+import { CONSULT_TOOL_NAME, createConsultTool } from './consult.js';
 import { mountOrchestratorRoutes } from './routes.js';
 
 export { isToolResultError };
@@ -110,6 +110,31 @@ function isHumanUserMessage(message) {
   return sourceKind === undefined || sourceKind === 'user';
 }
 
+// Mirrors DSH's AgentToolRegistry so ctx.tools.include() exposes ask_advisor per Agent
+// while keeping the unscoped view populated for conflict checks.
+function createConsultToolRegistry(tool) {
+  const admitted = new WeakSet();
+  return {
+    get(toolName, scope) {
+      if (toolName !== tool.name) return undefined;
+      if (scope !== undefined && !admitted.has(scope)) return undefined;
+      return tool;
+    },
+    getAll(scope) {
+      if (scope === undefined) return [tool];
+      return admitted.has(scope) ? [tool] : [];
+    },
+    set(agent, active) {
+      if (!agent || typeof agent !== 'object') return;
+      if (active) admitted.add(agent);
+      else admitted.delete(agent);
+    },
+    delete(agent) {
+      if (agent && typeof agent === 'object') admitted.delete(agent);
+    },
+  };
+}
+
 /**
  * Cordis plugin entrypoint.
  */
@@ -153,8 +178,15 @@ export function apply(ctx, config) {
     if (!session) return undefined;
     try {
       const projections = ctx.get('sessionProjections');
-      if (projections && typeof projections.snapshot === 'function') {
-        const cp = projections.snapshot(session, ['contextPressure'])?.values?.contextPressure;
+      if (projections) {
+        const snap = typeof projections.getProjections === 'function'
+          ? projections.getProjections(session, ['contextPressure'])
+          : (typeof projections.snapshot === 'function'
+            ? projections.snapshot(session, ['contextPressure'])
+            : undefined);
+        const cp = snap && snap.error === undefined && !snap.meta?.contextPressure?.error
+          ? snap.values?.contextPressure
+          : undefined;
         const projected = cp?.projectedTokens ?? cp?.pressureTokens;
         if (typeof projected === 'number' && Number.isFinite(projected)) {
           return projected;
@@ -226,6 +258,8 @@ export function apply(ctx, config) {
   }
 
   let consultToolRegistered = false;
+  let consultRegistry = null;
+  const openStepSessions = new Set();
 
   const advise = createAdviseController({
     state,
@@ -234,11 +268,32 @@ export function apply(ctx, config) {
     getSubagents: () => ctx.get('subagents'),
     getLlm: () => ctx.get('llm'),
     isConsultToolRegistered: () => consultToolRegistered,
+    isConsultToolAdmitted: (agent) => (
+      consultRegistry ? Boolean(consultRegistry.get(CONSULT_TOOL_NAME, agent)) : consultToolRegistered
+    ),
     getSubagentAllowedRoutes: readSessionSubagentRoutes,
     hasModelInfo: router.hasModelInfoSync,
     resolveConcreteEffort: router.resolveConcreteEffort,
     getTokenPressure,
   });
+
+  function syncConsultToolForAgent(agent, { deferWhileStepOpen = false } = {}) {
+    if (!consultRegistry || !agent) return;
+    if (deferWhileStepOpen && agent.id && openStepSessions.has(agent.id)) return;
+    consultRegistry.set(agent, advise.shouldAdmitConsultTool(agent));
+  }
+
+  function syncConsultToolForAllAgents(options = undefined) {
+    if (!consultRegistry) return;
+    for (const agent of listLiveAgents()) {
+      syncConsultToolForAgent(agent, options);
+    }
+  }
+
+  function getPlanModeService(agent) {
+    const scoped = agent ? ctx.get('agentPresets')?.serviceFor?.(agent, 'planMode') : undefined;
+    return scoped ?? ctx.get('planMode');
+  }
 
   /**
    * The plan mode DSH has committed. `planMode.get()` also reports a selection the user queued while
@@ -248,13 +303,24 @@ export function apply(ctx, config) {
    */
   function readNativePlanMode(agent) {
     try {
-      const pm = ctx.get('planMode');
+      const pm = getPlanModeService(agent);
       if (pm && typeof pm.get === 'function' && agent) {
         const res = pm.get(agent);
         if (res && typeof res === 'object' && typeof res.active === 'boolean') return res.active;
       }
     } catch {
       // planMode service not installed or session unavailable
+    }
+    try {
+      const projections = ctx.get('sessionProjections');
+      if (agent?.session && typeof projections?.getProjections === 'function') {
+        const snap = projections.getProjections(agent.session, ['plan']);
+        if (snap && snap.error === undefined && !snap.meta?.plan?.error && typeof snap.values?.plan?.active === 'boolean') {
+          return snap.values.plan.active;
+        }
+      }
+    } catch {
+      // plan projection unavailable
     }
     const session = agent?.id ? state.getSession(agent.id) : undefined;
     return session?.nativePlanActive === true;
@@ -266,11 +332,12 @@ export function apply(ctx, config) {
     const liveAgent = getLiveAgent(sid);
     if (!liveAgent || liveAgent.session?.header?.origin === 'subagent') return;
     try {
-      const pm = ctx.get('planMode');
+      const pm = getPlanModeService(liveAgent);
       if (!pm || typeof pm.get !== 'function') return;
       const res = pm.get(liveAgent);
       if (res && typeof res === 'object' && typeof res.active === 'boolean') {
         state.syncNativePlan(sid, res.active);
+        syncConsultToolForAgent(liveAgent, { deferWhileStepOpen: true });
       }
     } catch {
       // planMode service not installed or session unavailable
@@ -278,7 +345,9 @@ export function apply(ctx, config) {
   }
 
   function warmNow() {
-    void router.warmConfiguredModels(getRules(), listLiveAgents());
+    void router.warmConfiguredModels(getRules(), listLiveAgents())
+      .then(() => syncConsultToolForAllAgents({ deferWhileStepOpen: true }))
+      .catch(() => {});
   }
 
   ctx.inject(['llm'], () => {
@@ -309,7 +378,9 @@ export function apply(ctx, config) {
   });
 
   ctx.inject(['tools', 'llm'], (toolLlmCtx) => {
-    if (typeof toolLlmCtx?.tools?.register !== 'function') return;
+    const hasInclude = typeof toolLlmCtx?.tools?.include === 'function';
+    const hasRegister = typeof toolLlmCtx?.tools?.register === 'function';
+    if (!hasInclude && !hasRegister) return;
     const consultTool = createConsultTool({
       getLlm: () => ctx.get('llm'),
       advise,
@@ -320,6 +391,21 @@ export function apply(ctx, config) {
     });
     toolLlmCtx.effect(() => {
       try {
+        if (hasInclude) {
+          const registry = createConsultToolRegistry(consultTool);
+          consultRegistry = registry;
+          consultToolRegistered = true;
+          for (const agent of listLiveAgents()) {
+            if (agent?.id) reconcileNativePlan(agent.id);
+          }
+          syncConsultToolForAllAgents();
+          const unregister = toolLlmCtx.tools.include(registry);
+          return () => {
+            consultRegistry = null;
+            consultToolRegistered = false;
+            if (typeof unregister === 'function') unregister();
+          };
+        }
         const unregister = toolLlmCtx.tools.register(consultTool, {
           when: ({ agent }) => advise.shouldAdmitConsultTool(agent),
         });
@@ -329,6 +415,7 @@ export function apply(ctx, config) {
           if (typeof unregister === 'function') unregister();
         };
       } catch (error) {
+        consultRegistry = null;
         consultToolRegistered = false;
         ctx.logger.warn(
           `orchestrator: failed to register ask_advisor tool: ${error instanceof Error ? error.message : String(error)}`,
@@ -340,9 +427,20 @@ export function apply(ctx, config) {
 
   ctx.on('settings/document-updated', (ns) => {
     if (ns !== settingsNs) return;
+    reconcileSettingsUpdate();
+  });
+
+  ctx.on('loader/volatile-update', () => {
+    reconcileSettingsUpdate();
+  });
+
+  function reconcileSettingsUpdate() {
     router.invalidateCapabilityCache();
     const r = getRules();
     const agents = listLiveAgents();
+    if (!r.enabled || !r.advisorConsultTool || !r.executorProvider || !r.executorModel) {
+      syncConsultToolForAllAgents();
+    }
     void router.warmConfiguredModels(r, agents).then(() => {
       for (const agent of agents) {
         if (!r.enabled) {
@@ -354,6 +452,7 @@ export function apply(ctx, config) {
             reason: 'settings:updated',
           });
         }
+        syncConsultToolForAgent(agent, { deferWhileStepOpen: true });
       }
     }).catch((error) => {
       ctx.logger.warn(
@@ -363,7 +462,7 @@ export function apply(ctx, config) {
     ctx.logger.info(
       `orchestrator: settings updated (enabled=${r.enabled}, advise=${r.adviseEnabled}, executor=${r.executorProvider || '?'}/${r.executorModel || '?'})`,
     );
-  });
+  }
 
   // `agent/created` is dispatched serially and a rejecting listener fails the creation itself, so a
   // routing fault must never escape this handler.
@@ -387,6 +486,7 @@ export function apply(ctx, config) {
             action: nativeActive ? 'native-plan-enter' : 'execute-switch',
           });
         }
+        syncConsultToolForAgent(agent);
       } catch (error) {
         ctx.logger.warn(
           `orchestrator: agent/created routing failed for ${agent.id}: ${error instanceof Error ? error.message : String(error)}`,
@@ -427,6 +527,7 @@ export function apply(ctx, config) {
         messages: [message],
         nativePlanActive: readNativePlanMode(agent),
       });
+      syncConsultToolForAgent(agent);
     },
     { global: true },
   );
@@ -455,6 +556,7 @@ export function apply(ctx, config) {
               });
               const updated = state.getSession(agent.id);
               if (updated) updated._lastClaimedTurn = turnKey;
+              syncConsultToolForAgent(agent);
             } catch (error) {
               ctx.logger.warn(
                 `orchestrator: pre-step turn entry failed for ${agent.id}: ${error instanceof Error ? error.message : String(error)}`,
@@ -463,6 +565,7 @@ export function apply(ctx, config) {
           }
         }
       }
+      if (agent?.id) openStepSessions.add(agent.id);
       return next();
     },
     { global: true },
@@ -472,10 +575,12 @@ export function apply(ctx, config) {
     'agent/request',
     async (payload, next) => {
       const baseConfig = await next();
-      return router.decideRequest({
+      const decided = await router.decideRequest({
         agent: payload.agent,
         baseConfig,
       });
+      syncConsultToolForAgent(payload.agent, { deferWhileStepOpen: true });
+      return decided;
     },
     { global: true },
   );
@@ -537,6 +642,7 @@ export function apply(ctx, config) {
               reason: 'preset:selected',
             });
           }
+          if (liveAgent) syncConsultToolForAgent(liveAgent);
         });
         return;
       }
@@ -566,6 +672,7 @@ export function apply(ctx, config) {
               state.exitNativePlan(sessionId, { switched: false, reason: 'native-plan:event-off' });
             }
           }
+          if (liveAgent) syncConsultToolForAgent(liveAgent, { deferWhileStepOpen: true });
         });
         return;
       }
@@ -574,7 +681,14 @@ export function apply(ctx, config) {
         const d = event.data;
         if (d?.provider && d?.model && session && !session._applyingModelSelect && !session.isSubagent) {
           state.setBaselineTarget(sessionId, d);
-          void router.warmModelInfo(d.provider, d.model);
+          const liveAgent = getLiveAgent(sessionId);
+          if (liveAgent) syncConsultToolForAgent(liveAgent, { deferWhileStepOpen: true });
+          void router.warmModelInfo(d.provider, d.model)
+            .then(() => {
+              const latest = getLiveAgent(sessionId);
+              if (latest) syncConsultToolForAgent(latest, { deferWhileStepOpen: true });
+            })
+            .catch(() => {});
         }
         return;
       }
@@ -589,7 +703,12 @@ export function apply(ctx, config) {
       }
 
       if (event.type === 'step/end') {
-        if (!rules.enabled || !session || session.isSubagent || session.locked) return;
+        openStepSessions.delete(sessionId);
+        if (!rules.enabled || !session || session.isSubagent || session.locked) {
+          const liveOnEnd = getLiveAgent(sessionId);
+          if (liveOnEnd) syncConsultToolForAgent(liveOnEnd);
+          return;
+        }
         deferTransition(sessionId, 'step-end', () => {
           const current = state.getSession(sessionId);
           const currentRules = getRules();
@@ -600,7 +719,23 @@ export function apply(ctx, config) {
             agent: liveAgent,
             nextNativePlanActive: readNativePlanMode(liveAgent),
           });
+          syncConsultToolForAgent(liveAgent);
         });
+      }
+      if (event.type === 'step/start') {
+        openStepSessions.add(sessionId);
+      }
+    },
+    { global: true },
+  );
+
+  ctx.on(
+    'agent/error',
+    (payload) => {
+      const agent = payload?.agent;
+      if (agent?.id) {
+        openStepSessions.delete(agent.id);
+        syncConsultToolForAgent(agent);
       }
     },
     { global: true },
@@ -610,6 +745,8 @@ export function apply(ctx, config) {
     'agent/disposed',
     (payload) => {
       if (payload?.agent?.id) {
+        openStepSessions.delete(payload.agent.id);
+        consultRegistry?.delete(payload.agent);
         sessionSubagentRoutes.delete(payload.agent.id);
         advise.clearSessionState(payload.agent.id);
         state.disposeSession(payload.agent.id);
@@ -664,6 +801,7 @@ export function apply(ctx, config) {
               reason: 'unlock:reconcile',
             });
           }
+          syncConsultToolForAgent(liveAgent);
         },
         onSessionAdvise: (sessionId, enabled) => {
           const liveAgent = getLiveAgent(sessionId);
@@ -677,10 +815,11 @@ export function apply(ctx, config) {
               action: 'advise-toggle',
             });
           }
+          syncConsultToolForAgent(liveAgent);
         },
         onTogglePlanMode: (sessionId, active) => {
           const liveAgent = getLiveAgent(sessionId);
-          const pm = ctx.get('planMode');
+          const pm = getPlanModeService(liveAgent);
           if (!liveAgent || !pm || typeof pm.set !== 'function') {
             return { ok: false, error: 'DSH planMode service or live agent unavailable' };
           }
@@ -700,6 +839,7 @@ export function apply(ctx, config) {
               else state.exitNativePlan(sessionId, { switched: false, reason: 'native-plan:dock-toggle' });
             }
           }
+          syncConsultToolForAgent(liveAgent);
           return { ok: true, outcome };
         },
       }),

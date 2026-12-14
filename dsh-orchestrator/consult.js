@@ -448,6 +448,7 @@ export function createConsultTool({
       },
     },
     timeoutMs: CONSULT_TIMEOUT_MS,
+    host: 'independent',
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const question = typeof args?.question === 'string' ? args.question.trim() : '';

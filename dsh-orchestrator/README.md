@@ -1,6 +1,6 @@
 # `@zhuyeqi/dsh-orchestrator`
 
-一个面向 DeepSeek Harness (`DSH 0.2.x`) 的**极简统一模型编排插件**，把三件事做深做透：
+一个面向 DeepSeek Harness (`DSH 0.2.x / 0.3.x`) 的**极简统一模型编排插件**，把三件事做深做透：
 
 1. **确定性 `/plan` 联动（对齐 Claude Code `opusplan`）**
    - 进入原生 `/plan` 时确定性切换为 **Strong 模型**（显式配置的 Planner 或会话初始主模型，`auto-high`）深度规划；
@@ -40,7 +40,7 @@
 
 | 文件 | 职责 |
 |---|---|
-| [index.js](./index.js) | 插件入口、18 项平铺配置 schema、DSH 0.2.x 生命周期、`systemPrompt.context()` 注入、`ask_advisor` 工具注册、`assistant/message` 分账与 `planMode` 双向联动 |
+| [index.js](./index.js) | 插件入口、18 项平铺配置 schema、DSH 0.2.x / 0.3.x 生命周期（优先 `tools.include()` 按 Agent 门控并回退 `register()`、`sessionProjections.getProjections()` 并回退 `snapshot()`、预设隔离的 `planMode`）、`systemPrompt.context()` 注入、`ask_advisor` 工具注册、`assistant/message` 分账与 `planMode` 双向联动 |
 | [router.js](./router.js) | 确定性 `/plan` 调度、Strong/Executor/Explorer 解析、容量守卫与三级 Subagent 路由 |
 | [advise.js](./advise.js) | 三通道顾问分流提示词、修复轮次/连续报错/振荡提醒与可用性诊断 |
 | [verification.js](./verification.js) | 前台验证命令规范化解析与缩圈失败关联（Node / Python / Java / Go / Rust / .NET / Make） |
