@@ -6324,8 +6324,9 @@ async function readBody(response) {
 /**
 * The MMSP adapter: a Harness `LlmAdapter` speaking MMSP directly.
 *
-* Request side: DSH conversation messages map onto UniMessages — system and
-* one-shot prompts fold into `config.system_prompt`, tool results become
+* Request side: DSH conversation messages map onto UniMessages — leading system
+* and one-shot prompts fold into `config.system_prompt` while mid-conversation
+* system updates stay in-place as `<system-reminder>` user turns, tool results become
 * `tool_result.done` items on user-role messages (consecutive results fold
 * together), images become `inline_data.done` bytes, and tool-call ids that
 * upstream gateways could reject are remapped to `call_…` ids consistently
@@ -6449,11 +6450,23 @@ async function buildWireRequest(options, profile, hooks) {
 	const messages = projectFilesToText(options.messages, hooks.resolveFilePath);
 	const idMap = /* @__PURE__ */ new Map();
 	const wire = [];
-	let systemPrompt = typeof options.system === "string" ? options.system : "";
+	let systemPrompt = typeof options.system === "string" ? options.system.trim() : "";
 	for (const message of messages) switch (message.role) {
 		case "system": {
-			const text = message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n\n");
-			if (text.length > 0) systemPrompt = systemPrompt.length === 0 ? text : `${systemPrompt}\n\n${text}`;
+			const text = message.content.filter((block) => block.type === "text").map((block) => block.text.trim()).filter((part) => part.length > 0).join("\n\n");
+			if (text.length > 0) {
+				if (wire.length === 0) systemPrompt = systemPrompt.length === 0 ? text : `${systemPrompt}\n\n${text}`;
+				else {
+					const reminder = text.replaceAll("</system-reminder>", "<\\/system-reminder>");
+					wire.push({
+						role: "user",
+						content_items: [{
+							type: "text.done",
+							text: `<system-reminder>\n${reminder}\n</system-reminder>`
+						}]
+					});
+				}
+			}
 			break;
 		}
 		case "developer": break;
@@ -6828,6 +6841,14 @@ var MmspAdapter = class extends LlmAdapter {
 	}
 	providerRetryPolicy(provider) {
 		return this.deps.profiles().get(provider)?.retryPolicy;
+	}
+	imageRequestTarget(_provider, _model, image) {
+		return {
+			width: image.width,
+			height: image.height,
+			maxImageBytes: image.bytes,
+			imageTargetBytes: image.bytes
+		};
 	}
 	async listModels(provider) {
 		const profile = this.#profile(provider);
@@ -7226,7 +7247,11 @@ function apply(ctx, config) {
 		profiles,
 		resolveApiKey,
 		resolveAttachments: () => ctx.get("attachments"),
-		resolveImageAccess: (attachments, ref) => resolveImageAttachmentAccess(attachments, (hostPath) => ctx.get("fs")?.processPathFromHostPath(hostPath), ref),
+		resolveImageAccess: (ref) => {
+			const attachments = ctx.get("attachments");
+			if (attachments === void 0) return void 0;
+			return resolveImageAttachmentAccess(attachments, (hostPath) => ctx.get("fs")?.processPathFromHostPath(hostPath), ref);
+		},
 		resolveFilePath,
 		warn: (message) => ctx.logger.warn(message)
 	});

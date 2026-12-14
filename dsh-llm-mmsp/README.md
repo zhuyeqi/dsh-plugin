@@ -73,6 +73,7 @@ DeepSeek Harness ──MMSP POST {base}/stream (SSE UniEvent)──▶ MMSP serv
 ## 协议映射要点(与 mmsp-bridge 实测行为对齐)
 
 - **system/developer → `config.system_prompt`**(多段合并);`max_tokens`/`temperature`/`tools`/`thinking_level` 逐一映射。
+  - **仅会话开头的 system 并入 `config.system_prompt`**;对话中途插入的 system 更新（Harness runtime-context 快照）保持时间顺序，原地转成 `<system-reminder>` 的 user 轮次。这样动态上下文只追加到历史尾部，不会重写 system_prompt 击穿上游 Prompt Cache。
 - **工具结果回传**:role `tool` → `tool_result.done`(挂在 user 消息上,连续合并)。
 - **工具调用 id**:不匹配保守格式(`[A-Za-z0-9_-]{8,128}`)的历史 id(跨 provider 会话、手写数据)会在单次请求内一致地重映射为 `call_<hex>`,上游网关的 id 校验不会再 400。
 - **工具参数是 JSON 文本**(MMSP 0.5.9+/MMSP-RFC-0002 §3.4):`tool_call.done.arguments` 是模型写出的 JSON 文本,适配器**原样透传**给 Harness(不 parse/serialize,大整数、长小数不丢精度);旧服务端仍发对象时兼容地序列化;`.done` 缺参数时回退到 `tool_call.delta` 拼接结果。回放历史里的工具调用同样发 JSON 文本——MMSP 0.5.9 起对象形式只是过渡兼容,0.6.0 起会被拒绝(`InvalidMessageError`)。
@@ -110,4 +111,4 @@ node test/run-tests.mjs
 
 client bundle 的 UI 原子(Checkbox/Switch 等)从 harness checkout 的**源码**打包(`client-primitives.js`,npm 上的 primitives 包版本过旧不可用):checkout 根默认取本仓库的兄弟目录 `../deepseek-harness`,位置不同时用 `DSH_HARNESS_CHECKOUT=/path/to/deepseek-harness pnpm bundle` 覆盖。测试用的 react/react-dom 已是本插件 devDependencies,无需再借外部路径。
 
-测试覆盖:请求翻译(system 合并、工具 id 重映射、thinking 回放开关)、流式翻译(text/thinking/tool_call、stop 纠偏、usage 映射)、keep-alive、空响应/流中断/流内错误/HTTP 错误分类、调用方中止、模型元数据、discovery(预置清单直答 + 端点探测)。
+测试覆盖:请求翻译(system 合并、会话中 system 原地转 `<system-reminder>`、工具 id 重映射、thinking 回放开关)、流式翻译(text/thinking/tool_call、stop 纠偏、usage 映射)、keep-alive、空响应/流中断/流内错误/HTTP 错误分类、调用方中止、模型元数据、discovery(预置清单直答 + 端点探测)、图片附件(1 参 `resolveImageAccess` + `imageRequestTarget` 字节预算)。

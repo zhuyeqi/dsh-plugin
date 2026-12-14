@@ -239,11 +239,15 @@ export function apply(ctx, config) {
     profiles,
     resolveApiKey,
     resolveAttachments: () => ctx.get('attachments'),
-    resolveImageAccess: (attachments, ref) => resolveImageAttachmentAccess(
-      attachments,
-      hostPath => ctx.get('fs')?.processPathFromHostPath(hostPath),
-      ref,
-    ),
+    resolveImageAccess: ref => {
+      const attachments = ctx.get('attachments')
+      if (attachments === undefined) return undefined
+      return resolveImageAttachmentAccess(
+        attachments,
+        hostPath => ctx.get('fs')?.processPathFromHostPath(hostPath),
+        ref,
+      )
+    },
     resolveFilePath,
     warn: message => ctx.logger.warn(message),
   })

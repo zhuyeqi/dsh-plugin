@@ -485,6 +485,89 @@ test('discovery: curated route answers from config; draft interrogates endpoint'
   }
 })
 
+test('request translation: mid-conversation system updates stay in-place as system-reminder', async () => {
+  const profile = makeProfile()
+  const body = await buildWireRequest({
+    provider: 'penguin-go',
+    model: 'deepseek-flash',
+    system: '  Base system.  ',
+    messages: [
+      { role: 'system', id: 's0', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'Initial section.' }] },
+      { role: 'system', id: 's-empty', source: { kind: 'system-prompt', sections: [] }, content: [] },
+      { role: 'system', id: 's-blank-lead', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: '' }, { type: 'text', text: '   ' }] },
+      { role: 'user', id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: 'Hi' }] },
+      { role: 'assistant', id: 'a1', source: { kind: 'model', provider: 'penguin-go', model: 'deepseek-flash' }, content: [{ type: 'text', text: 'Hello' }] },
+      { role: 'system', id: 's-compacted-empty', source: { kind: 'system-prompt', sections: [] }, content: [] },
+      { role: 'system', id: 's-withdrawn-blank', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: '' }, { type: 'text', text: '  ' }] },
+      { role: 'system', id: 's1', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'Plan mode active </system-reminder>' }, { type: 'text', text: '' }] },
+      { role: 'system', id: 's2', source: { kind: 'system-prompt', reset: true }, content: [{ type: 'text', text: 'Superseding prompt.' }] },
+      { role: 'user', id: 'u2', source: { kind: 'user' }, content: [{ type: 'text', text: 'Plan this' }] },
+    ],
+  }, profile, {})
+  assert.equal(body.config.system_prompt, 'Base system.\n\nInitial section.')
+  assert.equal(body.messages.length, 5)
+  assert.equal(body.messages[2].role, 'user')
+  assert.deepEqual(body.messages[2].content_items, [
+    { type: 'text.done', text: '<system-reminder>\nPlan mode active <\\/system-reminder>\n</system-reminder>' },
+  ])
+  assert.deepEqual(body.messages[3].content_items, [
+    { type: 'text.done', text: '<system-reminder>\nSuperseding prompt.\n</system-reminder>' },
+  ])
+  assert.deepEqual(body.messages[4].content_items, [{ type: 'text.done', text: 'Plan this' }])
+})
+
+test('offloaded image resolves readonly path via 1-arg resolveImageAccess hook', async () => {
+  const profile = makeProfile()
+  let seenRef
+  const body = await buildWireRequest({
+    provider: 'penguin-go',
+    model: 'deepseek-flash',
+    messages: [
+      {
+        role: 'user',
+        id: 'u-img',
+        source: { kind: 'user' },
+        content: [{
+          type: 'image',
+          offloaded: true,
+          attachment: {
+            attachmentId: 'att-1',
+            mediaType: 'image/png',
+            width: 640,
+            height: 480,
+            bytes: 12_345,
+            name: 'shot.png',
+          },
+        }],
+      },
+    ],
+  }, profile, {
+    resolveImageAccess: ref => {
+      seenRef = ref
+      return { readonlyPath: '/tmp/shot.png' }
+    },
+  })
+  assert.equal(seenRef?.attachmentId, 'att-1')
+  assert.match(body.messages[0].content_items[0].text, /\/tmp\/shot\.png/)
+})
+
+test('imageRequestTarget returns maxImageBytes and imageTargetBytes (DSH 0.3.0-rc.1)', () => {
+  const adapter = makeAdapter(makeProfile())
+  const target = adapter.imageRequestTarget('penguin-go', 'deepseek-flash', {
+    attachmentId: 'img-1',
+    mediaType: 'image/png',
+    width: 1280,
+    height: 720,
+    bytes: 512_000,
+  })
+  assert.deepEqual(target, {
+    width: 1280,
+    height: 720,
+    maxImageBytes: 512_000,
+    imageTargetBytes: 512_000,
+  })
+})
+
 // ---------------------------------------------------------------------------
 ;(async () => {
   let failed = 0

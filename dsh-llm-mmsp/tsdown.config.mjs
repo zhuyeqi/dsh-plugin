@@ -30,7 +30,12 @@ const PRIMITIVES_SRC_FILES = [
   'src/Checkbox.tsx', 'src/Switch.tsx', 'src/AnimatedRows.tsx',
   'src/useRowDragPreview.ts', 'src/icons/index.tsx',
 ]
-if (!existsSync(resolve(HARNESS_CHECKOUT, 'packages/client/ui-primitives', PRIMITIVES_SRC_FILES[0]))) {
+const PRIMITIVES_PKG = resolve(HARNESS_CHECKOUT, 'packages/client/ui-primitives')
+// DSH 0.2.3+ moved ui-primitives sources from src/ to src/client/.
+const PRIMITIVES_SRC_DIR = existsSync(resolve(PRIMITIVES_PKG, 'src/client/Checkbox.tsx'))
+  ? resolve(PRIMITIVES_PKG, 'src/client')
+  : resolve(PRIMITIVES_PKG, 'src')
+if (!existsSync(resolve(PRIMITIVES_SRC_DIR, 'Checkbox.tsx'))) {
   throw new Error(
     `[llm-mmsp] harness checkout with ui-primitives source not found at ${HARNESS_CHECKOUT}; ` +
     'set DSH_HARNESS_CHECKOUT=/path/to/deepseek-harness to build the client bundle',
@@ -42,7 +47,7 @@ if (!existsSync(resolve(HARNESS_CHECKOUT, 'packages/client/ui-primitives', PRIMI
 // keep resolving to the shim.
 const PRIMITIVES_ALIAS = Object.fromEntries(PRIMITIVES_SRC_FILES.map((file) => [
   `harness-ui-primitives/${file}`,
-  resolve(HARNESS_CHECKOUT, 'packages/client/ui-primitives', file),
+  resolve(PRIMITIVES_SRC_DIR, file.replace(/^src\//, '')),
 ]))
 
 const CSS_MODULE_PREFIX = '\0mmsp-css-module:'
