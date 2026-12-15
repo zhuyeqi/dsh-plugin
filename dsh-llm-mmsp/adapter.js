@@ -25,7 +25,7 @@
 import { randomUUID } from 'node:crypto'
 
 import {
-  attributionHeaders,
+  attributionHeaders as defaultAttributionHeaders,
   LlmAdapter,
   LlmError,
   offloadedImageText,
@@ -474,7 +474,7 @@ async function* uniEvents(payloads) {
 
 /** One route's profile facts the adapter reads per operation. */
 export class MmspAdapter extends LlmAdapter {
-  /** @param deps - {profiles, resolveApiKey, resolveAttachments, resolveImageAccess, resolveFilePath, warn} */
+  /** @param deps - {profiles, resolveApiKey, resolveAttachments, resolveImageAccess, resolveFilePath, warn, attributionHeaders} */
   constructor(deps) {
     super()
     this.deps = deps
@@ -597,13 +597,10 @@ export class MmspAdapter extends LlmAdapter {
       signal,
     }
     const body = await buildWireRequest(options, profile, hooks)
-    const headers = {
-      ...attributionHeaders(),
-      'content-type': 'application/json',
-      accept: 'text/event-stream',
-      ...profile.headers,
-      ...(apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}` }),
-    }
+    const headers = new Headers({ 'content-type': 'application/json', accept: 'text/event-stream' })
+    for (const [name, value] of Object.entries(profile.headers ?? {})) headers.set(name, value)
+    for (const [name, value] of Object.entries((this.deps.attributionHeaders ?? defaultAttributionHeaders)())) headers.set(name, value)
+    if (apiKey !== undefined) headers.set('authorization', `Bearer ${apiKey}`)
     let response
     try {
       response = await fetch(`${baseURL}${STREAM_ROUTE}`, {

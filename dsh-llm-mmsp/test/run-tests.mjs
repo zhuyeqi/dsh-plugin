@@ -4,10 +4,19 @@
  */
 import { createServer } from 'node:http'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { MmspAdapter, buildWireRequest, translateEvents } from '../adapter.js'
+import { hostAttributionHeaders, readDshVersion } from '../attribution.js'
 import { discoverModels } from '../discovery.js'
 import { providerError, assertBaseURL } from '../wire.js'
+
+const HOST_VERSION = '0.3.0-rc.2'
+const HOST_SUFFIX = 'dsh-profile/desktop'
+const hostAttribution = () => hostAttributionHeaders(HOST_VERSION, HOST_SUFFIX)
+const HOST_USER_AGENT = `deepseek-harness/${HOST_VERSION} (+https://github.com/deepseek-ai/deepseek-harness) ${HOST_SUFFIX}`
 
 // ---------------------------------------------------------------------------
 // Minimal resolved-profile factory (mirrors index.js resolveProfiles output).
@@ -36,6 +45,7 @@ function makeAdapter(profile, warnings = []) {
   return new MmspAdapter({
     profiles,
     resolveApiKey: async () => 'test-key',
+    attributionHeaders: hostAttribution,
     resolveAttachments: () => undefined,
     warn: message => warnings.push(message),
   })
@@ -100,6 +110,30 @@ test('baseURL validation', () => {
   assert.throws(() => assertBaseURL('ftp://x/'), /http\(s\)/)
   assert.throws(() => assertBaseURL(''), /required/)
   assert.throws(() => assertBaseURL('https://user:pw@x.example/v1'), /credentials/)
+})
+
+test('DSH attribution: running version and launcher suffix, with RFC 9110 validation', () => {
+  assert.equal(hostAttributionHeaders(HOST_VERSION, HOST_SUFFIX)['user-agent'], HOST_USER_AGENT)
+  assert.equal(
+    hostAttributionHeaders(HOST_VERSION, '')['user-agent'],
+    `deepseek-harness/${HOST_VERSION} (+https://github.com/deepseek-ai/deepseek-harness)`,
+  )
+  assert.throws(() => hostAttributionHeaders(HOST_VERSION, 'bad suffix'), /DSH_USER_AGENT_SUFFIX must be an RFC 9110 product token/)
+  assert.throws(() => hostAttributionHeaders('', ''), /running DSH version/)
+})
+
+test('DSH version comes from the launcher install anchor manifest', () => {
+  assert.equal(readDshVersion(undefined), undefined)
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mmsp-version-'))
+  try {
+    const manifest = join(dir, 'package.json')
+    writeFileSync(manifest, JSON.stringify({ name: '@deepseek-ai/dsh', version: HOST_VERSION }))
+    assert.equal(readDshVersion(manifest), HOST_VERSION)
+    writeFileSync(manifest, JSON.stringify({ name: '@deepseek-ai/dsh' }))
+    assert.equal(readDshVersion(manifest), undefined)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('providerError classification', () => {
@@ -395,7 +429,36 @@ test('HTTP error before stream maps with status', async () => {
     )
     // Authorization header sent from the credential seam
     assert.equal(server.state.lastHeaders.authorization, 'Bearer test-key')
-    assert.match(String(server.state.lastHeaders['user-agent']), /deepseek-harness\//)
+    assert.equal(server.state.lastHeaders['user-agent'], HOST_USER_AGENT)
+  } finally {
+    await server.close()
+  }
+})
+
+test('DSH attribution wins over provider headers, case-insensitively', async () => {
+  const server = await startServer()
+  try {
+    const profile = makeProfile({
+      baseURL: server.url,
+      headers: {
+        'user-agent': 'provider-default',
+        'User-Agent': 'provider-mixed-case',
+        'x-route-header': 'kept',
+        accept: 'text/x-provider',
+      },
+    })
+    const adapter = makeAdapter(profile)
+    await assert.rejects(
+      collect(adapter.stream({
+        provider: 'penguin-go',
+        model: 'deepseek-flash',
+        messages: [{ role: 'user', id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      })),
+      error => error.code === 'SERVER',
+    )
+    assert.equal(server.state.lastHeaders['user-agent'], HOST_USER_AGENT)
+    assert.equal(server.state.lastHeaders['x-route-header'], 'kept')
+    assert.equal(server.state.lastHeaders.accept, 'text/x-provider')
   } finally {
     await server.close()
   }
@@ -463,6 +526,7 @@ test('discovery: curated route answers from config; draft interrogates endpoint'
     const fromConfig = await discoverModels({ provider: 'penguin-go' }, {
       profileFor: () => curated,
       resolveApiKeyFor: async () => 'k',
+      attributionHeaders: hostAttribution,
     })
     assert.deepEqual(fromConfig.map(model => model.id), ['deepseek-flash'])
     assert.equal(modelRequests, 0)
@@ -470,16 +534,28 @@ test('discovery: curated route answers from config; draft interrogates endpoint'
     const fromEndpoint = await discoverModels({ baseURL: server.url, apiKey: 'draft-key' }, {
       profileFor: () => undefined,
       resolveApiKeyFor: async () => { throw new Error('should not resolve') },
+      attributionHeaders: hostAttribution,
     })
     assert.equal(modelRequests, 1)
+    assert.equal(server.state.lastHeaders['user-agent'], HOST_USER_AGENT)
+    assert.equal(server.state.lastHeaders.authorization, 'Bearer draft-key')
     assert.deepEqual(fromEndpoint[1], { id: 'gemini-3.5-flash', name: 'Gemini 3.5 Flash', contextWindow: 1048576, maxTokens: 65536, inputModalities: ['text', 'image'] })
     // stored route without declared models is interrogated with its stored credential
-    const empty = makeProfile({ baseURL: server.url, models: new Map() })
+    const empty = makeProfile({
+      baseURL: server.url,
+      models: new Map(),
+      headers: { 'user-agent': 'provider-default', 'User-Agent': 'provider-mixed-case', 'x-route-header': 'stored', accept: 'application/x-provider' },
+    })
     await discoverModels({ provider: 'penguin-go' }, {
       profileFor: () => empty,
       resolveApiKeyFor: async () => 'stored-key',
+      attributionHeaders: hostAttribution,
     })
     assert.equal(modelRequests, 2)
+    assert.equal(server.state.lastHeaders['user-agent'], HOST_USER_AGENT)
+    assert.equal(server.state.lastHeaders['x-route-header'], 'stored')
+    assert.equal(server.state.lastHeaders.accept, 'application/x-provider')
+    assert.equal(server.state.lastHeaders.authorization, 'Bearer stored-key')
   } finally {
     await server.close()
   }

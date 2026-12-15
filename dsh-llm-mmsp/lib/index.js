@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 // node_modules/.pnpm/@deepseek-ai+cosmokit@1.9.0/node_modules/@deepseek-ai/cosmokit/lib/index.js
 /** Return true when a value is `null` or `undefined`. */
@@ -6822,7 +6823,7 @@ async function* uniEvents(payloads) {
 }
 /** One route's profile facts the adapter reads per operation. */
 var MmspAdapter = class extends LlmAdapter {
-	/** @param deps - {profiles, resolveApiKey, resolveAttachments, resolveImageAccess, resolveFilePath, warn} */
+	/** @param deps - {profiles, resolveApiKey, resolveAttachments, resolveImageAccess, resolveFilePath, warn, attributionHeaders} */
 	constructor(deps) {
 		super();
 		this.deps = deps;
@@ -6930,13 +6931,13 @@ var MmspAdapter = class extends LlmAdapter {
 			warn: this.deps.warn,
 			signal
 		});
-		const headers = {
-			...attributionHeaders(),
+		const headers = new Headers({
 			"content-type": "application/json",
-			accept: "text/event-stream",
-			...profile.headers,
-			...apiKey === void 0 ? {} : { authorization: `Bearer ${apiKey}` }
-		};
+			accept: "text/event-stream"
+		});
+		for (const [name, value] of Object.entries(profile.headers ?? {})) headers.set(name, value);
+		for (const [name, value] of Object.entries((this.deps.attributionHeaders ?? attributionHeaders)())) headers.set(name, value);
+		if (apiKey !== void 0) headers.set("authorization", `Bearer ${apiKey}`);
 		let response;
 		try {
 			response = await fetch(`${baseURL}${STREAM_ROUTE}`, {
@@ -6964,6 +6965,53 @@ var MmspAdapter = class extends LlmAdapter {
 		yield* translateEvents(uniEvents(parseSse(response.body, activity)), options.model, this.deps.warn);
 	}
 };
+
+// attribution.js
+/**
+* DSH attribution headers for MMSP requests.
+*
+* The plugin bundles its build-time copy of @deepseek-ai/dsh-llm, whose
+* attributionHeaders() would read the plugin's own package.json as the app
+* version. A profile plugin must report the running DSH version instead, so
+* the version comes from the launcher's profileContext.installAnchor while
+* the public product identity still comes from @deepseek-ai/dsh-llm.
+*
+* @module dsh-llm-mmsp/attribution
+*/
+/** RFC 9110 §10.1.5 product token accepted for the launcher's UA suffix. */
+const PRODUCT_TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+(?:\/[!#$%&'*+.^_`|~0-9A-Za-z-]+)?$/;
+/**
+* Read the running DSH version from the launcher's install anchor.
+* @param installAnchor - `profileContext.installAnchor`, the running dsh package.json.
+* @returns its version, or undefined when no anchor or version is available.
+*/
+function readDshVersion(installAnchor) {
+	if (typeof installAnchor !== "string" || installAnchor.length === 0) return void 0;
+	const manifest = JSON.parse(readFileSync(installAnchor, "utf8"));
+	return typeof manifest?.version === "string" && manifest.version.length > 0 ? manifest.version : void 0;
+}
+/**
+* Render DSH's attribution headers for the running version. The bundled
+* dsh-llm copy supplies the public product identity; this wrapper supplies the
+* host version and the launcher's suffix, which that older copy does not read.
+* @param version - the running DSH version.
+* @param suffix - launcher-provided suffix; defaults to DSH_USER_AGENT_SUFFIX.
+* @returns headers to apply after provider-configured headers.
+*/
+function hostAttributionHeaders(version, suffix = process.env.DSH_USER_AGENT_SUFFIX) {
+	if (typeof version !== "string" || version.length === 0) throw new Error("DSH attribution needs the running DSH version");
+	const headers = attributionHeaders({
+		product: APP_IDENTITY.product,
+		version,
+		url: APP_IDENTITY.url
+	});
+	if (suffix === void 0 || suffix === "") return headers;
+	if (!PRODUCT_TOKEN.test(suffix)) throw new Error(`DSH_USER_AGENT_SUFFIX must be an RFC 9110 product token; got ${JSON.stringify(suffix)}`);
+	return {
+		...headers,
+		"user-agent": `${headers["user-agent"]} ${suffix}`
+	};
+}
 
 // discovery.js
 /**
@@ -7027,12 +7075,12 @@ async function discoverModels(request, context) {
 	if (apiKey === void 0 && request.provider !== void 0 && profile !== void 0) apiKey = await context.resolveApiKeyFor(request.provider, profile);
 	let response;
 	try {
+		const headers = new Headers({ accept: "application/json" });
+		for (const [name, value] of Object.entries(profile?.headers ?? {})) headers.set(name, value);
+		for (const [name, value] of Object.entries((context.attributionHeaders ?? attributionHeaders)())) headers.set(name, value);
+		if (apiKey !== void 0 && apiKey.length > 0) headers.set("authorization", `Bearer ${apiKey}`);
 		response = await fetch(`${baseURL}${MODELS_ROUTE}`, {
-			headers: {
-				...attributionHeaders(),
-				accept: "application/json",
-				...apiKey === void 0 || apiKey.length === 0 ? {} : { authorization: `Bearer ${apiKey}` }
-			},
+			headers,
 			...request.signal === void 0 ? {} : { signal: request.signal },
 			redirect: "error"
 		});
@@ -7228,6 +7276,15 @@ function apply(ctx, config) {
 		return memoized;
 	};
 	profiles();
+	let dshVersion;
+	let versionError;
+	try {
+		dshVersion = readDshVersion(ctx.get("profileContext")?.installAnchor);
+	} catch (error) {
+		versionError = error;
+	}
+	if (dshVersion === void 0) ctx.logger.warn(`${PKG}: cannot determine the running DSH version` + (versionError === void 0 ? " (no profileContext.installAnchor)" : `: ${versionError instanceof Error ? versionError.message : String(versionError)}`) + "; DSH attribution falls back to the bundled dsh-llm version");
+	const attributionForHost = dshVersion === void 0 ? () => attributionHeaders() : () => hostAttributionHeaders(dshVersion);
 	const resolveApiKey = async (provider, profile) => {
 		const ref = profile.apiKeyEnv;
 		if (ref === void 0) {
@@ -7246,6 +7303,7 @@ function apply(ctx, config) {
 	const adapter = new MmspAdapter({
 		profiles,
 		resolveApiKey,
+		attributionHeaders: attributionForHost,
 		resolveAttachments: () => ctx.get("attachments"),
 		resolveImageAccess: (ref) => {
 			const attachments = ctx.get("attachments");
@@ -7280,6 +7338,7 @@ function apply(ctx, config) {
 	ctx.llm.registerModelDiscovery(settingsNs, (request, signal) => discoverModels(request, {
 		profileFor: (provider) => profiles().get(provider),
 		resolveApiKeyFor: (provider, profile) => resolveApiKey(provider, profile),
+		attributionHeaders: attributionForHost,
 		...signal === void 0 ? {} : { signal }
 	}));
 	let registration;

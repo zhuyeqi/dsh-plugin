@@ -15,7 +15,7 @@
  * @module dsh-llm-mmsp/discovery
  */
 
-import { attributionHeaders, LlmError } from '@deepseek-ai/dsh-llm'
+import { attributionHeaders as defaultAttributionHeaders, LlmError } from '@deepseek-ai/dsh-llm'
 
 import { assertBaseURL, MODELS_ROUTE, providerError, readBody } from './wire.js'
 
@@ -80,12 +80,12 @@ export async function discoverModels(request, context) {
   }
   let response
   try {
+    const headers = new Headers({ accept: 'application/json' })
+    for (const [name, value] of Object.entries(profile?.headers ?? {})) headers.set(name, value)
+    for (const [name, value] of Object.entries((context.attributionHeaders ?? defaultAttributionHeaders)())) headers.set(name, value)
+    if (apiKey !== undefined && apiKey.length > 0) headers.set('authorization', `Bearer ${apiKey}`)
     response = await fetch(`${baseURL}${MODELS_ROUTE}`, {
-      headers: {
-        ...attributionHeaders(),
-        accept: 'application/json',
-        ...(apiKey === undefined || apiKey.length === 0 ? {} : { authorization: `Bearer ${apiKey}` }),
-      },
+      headers,
       ...(request.signal === undefined ? {} : { signal: request.signal }),
       redirect: 'error',
     })

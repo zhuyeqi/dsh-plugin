@@ -31,7 +31,7 @@ DeepSeek Harness ──MMSP POST {base}/stream (SSE UniEvent)──▶ MMSP serv
 | `defaultContextWindow` / `defaultInput` | 未在 `models` 里声明的模型的兜底容量 / 输入模态 |
 | `thinkingLevel` | 本路由默认思考档位(`none…max`),映射 MMSP `config.thinking_level` |
 | `replayThinking` | 是否把助手历史中的 thinking 回传为 `thinking.done`(默认 **关**:多数 relay/上游拒绝无签名思考回放) |
-| `headers` | 额外请求头 |
+| `headers` | 额外请求头（`/stream` 与 `/models` 都会带；`User-Agent` 归因头不可覆盖） |
 | `streamIdleTimeoutMs` | 流式读空闲看门狗(默认 300000) |
 | `retryPolicy` | 同 dsh-llm-retry 的策略 schema |
 
@@ -83,7 +83,7 @@ DeepSeek Harness ──MMSP POST {base}/stream (SSE UniEvent)──▶ MMSP serv
 - **usage 语义**:`prompt_tokens`=未命中缓存输入,`cached_tokens` 单列;`output = thoughts + response`;`reasoningTokens` 取 `thoughts_tokens`。
 - **错误分类**:401/403/`vip_required`→`AUTH`;429→`RATE_LIMIT`;404→`UNKNOWN_MODEL`;上下文超限/欠费措辞→`CONTEXT_WINDOW_EXCEEDED`/`QUOTA`;HTTP 状态与流内 `{"error": ...}`(含内嵌 `status`)统一归一。
 - **keep-alive**:模型静默期服务器的 SSE 注释行会喂给空闲看门狗,长思考不会误超时。
-- 每个请求都带 Harness 归因头(`User-Agent: deepseek-harness/…`)。
+- 每个 `/stream` 与 `/models` 请求都带运行中 DSH 的归因头（`User-Agent: deepseek-harness/<DSH 版本> (+…)`，有 `DSH_USER_AGENT_SUFFIX` 时再加 `dsh-profile/<profile>`），不取插件自身版本。
 
 ## 与 mmsp-bridge 的关系
 

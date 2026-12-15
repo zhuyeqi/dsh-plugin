@@ -37,6 +37,7 @@
 import z from '@deepseek-ai/schemastery'
 import {
   assertUsableApiKey,
+  attributionHeaders as defaultAttributionHeaders,
   LlmError,
   resolveImageAttachmentAccess,
   resolveRetryPolicy,
@@ -47,6 +48,7 @@ import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
 
 import { MmspAdapter, THINKING_LEVELS } from './adapter.js'
+import { hostAttributionHeaders, readDshVersion } from './attribution.js'
 import { assertBaseURL } from './wire.js'
 import { discoverModels } from './discovery.js'
 
@@ -209,6 +211,24 @@ export function apply(ctx, config) {
   }
   profiles()
 
+  let dshVersion
+  let versionError
+  try {
+    dshVersion = readDshVersion(ctx.get('profileContext')?.installAnchor)
+  } catch (error) {
+    versionError = error
+  }
+  if (dshVersion === undefined) {
+    ctx.logger.warn(
+      `${PKG}: cannot determine the running DSH version`
+      + (versionError === undefined ? ' (no profileContext.installAnchor)' : `: ${versionError instanceof Error ? versionError.message : String(versionError)}`)
+      + '; DSH attribution falls back to the bundled dsh-llm version',
+    )
+  }
+  const attributionForHost = dshVersion === undefined
+    ? () => defaultAttributionHeaders()
+    : () => hostAttributionHeaders(dshVersion)
+
   const resolveApiKey = async (provider, profile) => {
     const ref = profile.apiKeyEnv
     if (ref === undefined) {
@@ -238,6 +258,7 @@ export function apply(ctx, config) {
   const adapter = new MmspAdapter({
     profiles,
     resolveApiKey,
+    attributionHeaders: attributionForHost,
     resolveAttachments: () => ctx.get('attachments'),
     resolveImageAccess: ref => {
       const attachments = ctx.get('attachments')
@@ -279,6 +300,7 @@ export function apply(ctx, config) {
   ctx.llm.registerModelDiscovery(settingsNs, (request, signal) => discoverModels(request, {
     profileFor: provider => profiles().get(provider),
     resolveApiKeyFor: (provider, profile) => resolveApiKey(provider, profile),
+    attributionHeaders: attributionForHost,
     ...(signal === undefined ? {} : { signal }),
   }))
 
