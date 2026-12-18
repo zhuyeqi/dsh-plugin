@@ -4687,14 +4687,6 @@ var HarnessError = class extends Error {
 * to repeat.
 */
 const EMPTY_RESPONSE_CODE = "EMPTY_RESPONSE";
-/**
-* Canonical provider-neutral code for a credential that was supplied but
-* cannot be used — malformed rather than absent. Distinct from
-* `MISSING_CREDENTIAL` because the fix differs: correct the stored value
-* rather than supply one. Deliberately outside the default retryable set —
-* a malformed credential fails identically on every attempt.
-*/
-const INVALID_CREDENTIAL_CODE = "INVALID_CREDENTIAL";
 /** Structured codes and plain phrases that explicitly name a context bound being exceeded. */
 const STRUCTURED_CONTEXT_OVERFLOW = new RegExp(String.raw`(?:^|[^a-z0-9])context[\s_-](?:length|window)[\s_-]` + String.raw`(?:exceed(?:ed|s)?|overflow(?:ed)?|limit[\s_-]exceeded)(?:$|[^a-z0-9])`, "i");
 /** Request-size wording that ties "too large" directly to model context capacity. */
@@ -4924,46 +4916,6 @@ function errorMessage(error) {
 /** Trust only Harness-owned codes; third-party SDK codes are not our taxonomy. */
 function harnessErrorCode(error) {
 	return error instanceof HarnessError ? error.code : "UNKNOWN";
-}
-/**
-* The one definition of a well-formed provider API key, shared by every
-* adapter that puts one in an HTTP header.
-* @module @deepseek-ai/dsh-llm/api-key
-*/
-/**
-* Characters an HTTP header value carries verbatim and every known provider
-* key uses: printable ASCII, space excluded. A key outside this set cannot
-* reach any provider — `fetch` refuses to build the header — so this is a
-* transport invariant rather than one provider's policy. Latin-1 is excluded
-* deliberately: a header could carry it, but no provider issues it, and
-* admitting it trades a local explained refusal for an opaque 401.
-*/
-const LEGAL_API_KEY = /^[\x21-\x7E]+$/;
-/**
-* Judge one *supplied* API key, trimming surrounding whitespace first.
-*
-* Trimming is silent because a padded key has one unambiguous reading; every
-* other defect is reported. Absence is a configuration state this function
-* never sees — a profile naming no credential authenticates through the
-* provider's own ambient discovery or OAuth — so callers decide whether a
-* value was supplied before asking.
-* @param raw - the key exactly as configured, stored, or typed.
-* @returns the trimmed key, or why it cannot be used.
-*/
-function normalizeApiKey(raw) {
-	const value = raw.trim();
-	if (value.length === 0) return {
-		ok: false,
-		reason: "empty"
-	};
-	if (!LEGAL_API_KEY.test(value)) return {
-		ok: false,
-		reason: "illegalCharacters"
-	};
-	return {
-		ok: true,
-		value
-	};
 }
 /** Content-block structure helpers. @module @deepseek-ai/dsh-llm/content */
 /**
@@ -5327,29 +5279,6 @@ var LlmError = class extends HarnessError {
 		});
 	}
 };
-/**
-* Accept one supplied credential, or refuse it as unusable.
-*
-* A stored key arrives from the credentials seam, a `.env` line, or a shell
-* export, all of which pick up surrounding whitespace, so trimming is silent.
-* Anything else fails here rather than inside `fetch`, whose ByteString
-* refusal names a UTF-16 code point instead of the setting to change. The key
-* never enters the message: `ref` names where to fix it, and echoing any part
-* of a secret into a log or a UI is the failure this diagnosis avoids.
-*
-* Lives beside {@link LlmError} rather than in `./api-key.ts` so the predicate
-* module stays dependency-free; both adapters share this one diagnosis instead
-* of keeping near-identical local copies.
-* @param raw - the credential exactly as supplied.
-* @param pkg - the refusing package name, prefixed to the diagnostic.
-* @param ref - the credential reference the value resolved through.
-* @returns the trimmed, usable key.
-*/
-function assertUsableApiKey(raw, pkg, ref) {
-	const checked = normalizeApiKey(raw);
-	if (checked.ok) return checked.value;
-	throw new LlmError(checked.reason === "empty" ? `${pkg}: the API key resolved from ${ref} is blank; set ${ref} to the raw key (the web Models page writes it) or export it in the launching environment` : `${pkg}: the API key resolved from ${ref} contains characters no HTTP header can carry; set ${ref} to the raw key alone (the web Models page writes it)`, INVALID_CREDENTIAL_CODE);
-}
 /**
 * Provider-wire adapter for the harness message and stream vocabulary. Register implementations
 * with `ctx.llm.registerAdapter(providers, adapter)`. Every provider HTTP request must include
@@ -7149,6 +7078,18 @@ const name = "llm-mmsp";
 const inject = ["llm"];
 const NS = "llm-mmsp";
 const PKG = "dsh-llm-mmsp";
+/**
+* Local copy of the api-key predicate `@deepseek-ai/dsh-llm` stopped exporting
+* (DSH 0.3.0, deepseek-request-auth): trim, then require printable ASCII so the
+* value can ride an HTTP header. Failure names the credential reference, never the key.
+*/
+const LEGAL_API_KEY = /^[\x21-\x7E]+$/;
+function assertUsableApiKey(raw, pkg, ref) {
+	const value = raw.trim();
+	if (value.length === 0) throw new LlmError(`${pkg}: the API key resolved from ${ref} is blank; set ${ref} to the raw key (the web Models page writes it) or export it in the launching environment`, "INVALID_CREDENTIAL");
+	if (!LEGAL_API_KEY.test(value)) throw new LlmError(`${pkg}: the API key resolved from ${ref} contains characters no HTTP header can carry; set ${ref} to the raw key alone (the web Models page writes it)`, "INVALID_CREDENTIAL");
+	return value;
+}
 /** Default maximum idle interval while an adapter stream read is outstanding. */
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 3e5;
 /** Context capacity assumed for a model configuration does not size. */

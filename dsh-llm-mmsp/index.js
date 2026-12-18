@@ -36,7 +36,6 @@
 
 import z from '@deepseek-ai/schemastery'
 import {
-  assertUsableApiKey,
   attributionHeaders as defaultAttributionHeaders,
   LlmError,
   resolveImageAttachmentAccess,
@@ -61,6 +60,32 @@ export const inject = ['llm']
 
 const NS = 'llm-mmsp'
 const PKG = 'dsh-llm-mmsp'
+
+/**
+ * Local copy of the api-key predicate `@deepseek-ai/dsh-llm` stopped exporting
+ * (DSH 0.3.0, deepseek-request-auth): trim, then require printable ASCII so the
+ * value can ride an HTTP header. Failure names the credential reference, never the key.
+ */
+const LEGAL_API_KEY = /^[\x21-\x7E]+$/
+
+function assertUsableApiKey(raw, pkg, ref) {
+  const value = raw.trim()
+  if (value.length === 0) {
+    throw new LlmError(
+      `${pkg}: the API key resolved from ${ref} is blank; set ${ref} to the raw key`
+      + ' (the web Models page writes it) or export it in the launching environment',
+      'INVALID_CREDENTIAL',
+    )
+  }
+  if (!LEGAL_API_KEY.test(value)) {
+    throw new LlmError(
+      `${pkg}: the API key resolved from ${ref} contains characters no HTTP header can carry;`
+      + ` set ${ref} to the raw key alone (the web Models page writes it)`,
+      'INVALID_CREDENTIAL',
+    )
+  }
+  return value
+}
 
 /** Default maximum idle interval while an adapter stream read is outstanding. */
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
