@@ -13,7 +13,7 @@ import z from '@deepseek-ai/schemastery';
 
 import { createOrchestratorState, resolveEffectiveRules } from './state.js';
 import { createStatePersistence, resolveDefaultStatePath } from './persistence.js';
-import { createRouter, findSessionEvent } from './router.js';
+import { createRouter } from './router.js';
 import { createAdviseController, isToolResultError } from './advise.js';
 import { CONSULT_TOOL_NAME, createConsultTool } from './consult.js';
 import { mountOrchestratorRoutes } from './routes.js';
@@ -214,14 +214,6 @@ export function apply(ctx, config) {
     getTokenPressure,
   });
 
-  /**
-   * Routes each Session may name explicitly for a child, keyed by Session id.
-   * `null` caches "no policy recorded" (explicit selection is limited to the parent route);
-   * an array caches the exact allowlist. The durable policy event is appended once, when the
-   * Session is created, so one read per Session lifetime is enough.
-   */
-  const sessionSubagentRoutes = new Map();
-
   function normalizeAllowedRoutes(list) {
     if (!Array.isArray(list)) return null;
     const routes = [];
@@ -235,26 +227,25 @@ export function apply(ctx, config) {
   }
 
   /**
-   * Read the Session's durable `subagent/model-selection-policy` — the same log-only event
-   * `@deepseek-ai/dsh-tool-subagent` folds to authorize explicit child routes. DSH's
-   * `subagentModelSelectionProjectionDefinition` keeps the first recorded policy across the full
-   * Session log (including fork-inherited events), so scan forward via `snapshotEvents()`.
+   * Read the routes DSH currently authorizes for explicit child delegation — the live
+   * `subagentModelSelection` Host setting owned by `@deepseek-ai/dsh-tool-subagent`
+   * (DSH 0.3.0 stopped appending and reading the per-Session policy event this replaces).
+   * The service samples the setting on every call, so a settings edit applies to the
+   * next delegation in every Session without any cache.
    *
-   * @returns the exact allowed routes, or `undefined` when the Session has no policy.
+   * @returns the exact allowed routes, or `undefined` when model selection is off,
+   *   the row is absent, or its current value is malformed.
    */
-  function readSessionSubagentRoutes(agent) {
-    const sessionId = agent?.id;
-    if (!sessionId) return undefined;
-    if (sessionSubagentRoutes.has(sessionId)) {
-      const cached = sessionSubagentRoutes.get(sessionId);
-      return cached === null ? undefined : cached;
+  function readSubagentAllowedRoutes(agent) {
+    if (!agent?.id) return undefined;
+    try {
+      const raw = ctx.get('subagentModelSelection')?.allowedRoutes();
+      const normalized = normalizeAllowedRoutes(raw) ?? undefined;
+      return normalized;
+    } catch {
+      // An enabled-but-empty or malformed setting throws; stay restrictive like an absent policy.
+      return undefined;
     }
-
-    const event = findSessionEvent(agent?.session, 'subagent/model-selection-policy');
-    const routes = event ? normalizeAllowedRoutes(event.data?.allowedModels) : null;
-
-    sessionSubagentRoutes.set(sessionId, routes);
-    return routes === null ? undefined : routes;
   }
 
   let consultToolRegistered = false;
@@ -271,7 +262,7 @@ export function apply(ctx, config) {
     isConsultToolAdmitted: (agent) => (
       consultRegistry ? Boolean(consultRegistry.get(CONSULT_TOOL_NAME, agent)) : consultToolRegistered
     ),
-    getSubagentAllowedRoutes: readSessionSubagentRoutes,
+    getSubagentAllowedRoutes: readSubagentAllowedRoutes,
     hasModelInfo: router.hasModelInfoSync,
     resolveConcreteEffort: router.resolveConcreteEffort,
     getTokenPressure,
@@ -620,13 +611,6 @@ export function apply(ctx, config) {
       const rules = getRules();
       const session = state.getSession(sessionId);
 
-      // A read may land while the Session is still being created, before the host appended its
-      // policy; drop the cached answer so the next read sees the recorded allowlist.
-      if (event.type === 'subagent/model-selection-policy') {
-        sessionSubagentRoutes.delete(sessionId);
-        return;
-      }
-
       if (event.type === 'agent-preset/selected') {
         const presetId = typeof event.data?.agentPreset === 'string' ? event.data.agentPreset.trim() : '';
         if (!presetId || session?.isSubagent) return;
@@ -747,7 +731,6 @@ export function apply(ctx, config) {
       if (payload?.agent?.id) {
         openStepSessions.delete(payload.agent.id);
         consultRegistry?.delete(payload.agent);
-        sessionSubagentRoutes.delete(payload.agent.id);
         advise.clearSessionState(payload.agent.id);
         state.disposeSession(payload.agent.id);
       }
@@ -783,7 +766,7 @@ export function apply(ctx, config) {
         getSubagentModelSelectionEnabled: (sessionId) => {
           const liveAgent = getLiveAgent(sessionId);
           if (!liveAgent) return null;
-          return Array.isArray(readSessionSubagentRoutes(liveAgent));
+          return Array.isArray(readSubagentAllowedRoutes(liveAgent));
         },
         flushNow: () => persistence.flushSync(() => state.serialize()),
         onBeforeStatus: (sessionId) => reconcileNativePlan(sessionId),

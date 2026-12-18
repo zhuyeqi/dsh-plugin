@@ -53,10 +53,10 @@ function makeRules(overrides = {}) {
 }
 
 /**
- * Routes a Session records in its durable `subagent/model-selection-policy`. A controller given
- * this resolver behaves like a Session whose allowlist covers every tier the fixtures configure.
- * Omitting the resolver models a Session with no policy: explicit selection is limited to the
- * parent route, which is DSH's `assertAllowedModelSelection` fallback.
+ * Routes DSH's live `subagentModelSelection` Host setting authorizes for explicit child
+ * selection. A scenario given this list behaves like a setting whose allowlist covers every
+ * tier the fixtures configure. Omitting it models the setting switched off: explicit selection
+ * is limited to the parent route, which is DSH's `assertAllowedModelSelection` fallback.
  */
 const TEST_ALLOWED_ROUTES = [
   { provider: 'tiny', model: 'nano' },
@@ -74,6 +74,21 @@ const TEST_ALLOWED_ROUTES = [
 ];
 const allowAllRoutes = () => TEST_ALLOWED_ROUTES;
 
+/**
+ * Live `subagentModelSelection` Host setting stub. The plugin samples `allowedRoutes()` on
+ * every read, so a scenario may switch routes between reads to model a live settings edit;
+ * routes `undefined` models the setting switched off.
+ */
+const modelSelectionStub = { routes: undefined };
+const setModelSelectionRoutes = (routes) => {
+  modelSelectionStub.routes = Array.isArray(routes) ? routes : undefined;
+};
+const subagentModelSelectionService = () => ({
+  allowedRoutes: () => (Array.isArray(modelSelectionStub.routes)
+    ? modelSelectionStub.routes.map((route) => ({ ...route }))
+    : undefined),
+});
+
 /** Let deferred `session/event` transitions (queueMicrotask) run. */
 const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -85,12 +100,10 @@ function makeDsh02Agent(id, opts = {}) {
   };
   const messages = opts.messages ?? [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }];
   const toolMap = opts.tools ?? {};
-  // Durable allowlist an Agent host records once at Session creation. Absent means no policy,
-  // which limits explicit child selection to the parent route.
+  // Allowlist the live `subagentModelSelection` Host setting authorizes; absent means the
+  // setting is off, which limits explicit child selection to the parent route.
+  if (opts.allowedModels !== undefined) setModelSelectionRoutes(opts.allowedModels);
   const sessionEvents = [];
-  if (Array.isArray(opts.allowedModels)) {
-    sessionEvents.push({ seq: 0, type: 'subagent/model-selection-policy', data: { allowedModels: opts.allowedModels } });
-  }
   sessionEvents.push({ seq: sessionEvents.length, type: 'agent-preset/selected', data: { agentPreset: opts.agentPreset ?? 'standard' } });
   const model = {
     current: () => ({ ...selection }),
@@ -1113,6 +1126,7 @@ async function runTests() {
               }),
             };
           }
+          if (key === 'subagentModelSelection') return subagentModelSelectionService();
           return undefined;
         },
         effect(eff) { disposers.push(eff()); },
@@ -1247,6 +1261,7 @@ async function runTests() {
               }),
             };
           }
+          if (key === 'subagentModelSelection') return subagentModelSelectionService();
           return undefined;
         },
         effect(eff) { eff(); },
@@ -1405,6 +1420,7 @@ async function runTests() {
           if (key === 'llm') {
             return { resolveModelInfo: async () => modelInfo };
           }
+          if (key === 'subagentModelSelection') return subagentModelSelectionService();
           return undefined;
         },
         effect(eff) { eff(); },
@@ -2169,7 +2185,7 @@ async function runTests() {
               }),
             };
           }
-          // No `subagentModelSelection` service: 0.2.2-rc.5 exposes no allowlist accessor at all.
+          if (key === 'subagentModelSelection') return subagentModelSelectionService();
           return undefined;
         },
         effect(eff) { disposers.push(eff()); },
@@ -2241,6 +2257,7 @@ async function runTests() {
       // 2. No policy recorded: DSH limits explicit selection to the parent route, so no cross-model
       //    guidance may be advertised (this is the regression the fake-service test could not see).
       freshStateFile();
+      setModelSelectionRoutes(undefined);
       const noPolicyAgent = makeDsh02Agent('policy-2', {
         provider: 'tx',
         model: 'kimi-k3.1-pro',
@@ -2358,13 +2375,13 @@ async function runTests() {
       assert.equal(sameTierStatus.json.session.subagentAvailable, false, 'advisor unavailable when Strong matches Executor');
       sameTierHost.dispose();
 
-      // 4d. Forked Session: `snapshotEvents()` includes inherited prefix; policy keeps first event (immutable),
-      //     while `agent-preset/selected` keeps last event.
+      // 4d. Forked Session: the allowlist comes from the live Host setting, so fork inheritance
+      //     and "first event wins" no longer apply — a settings edit applies to the next read,
+      //     while `agent-preset/selected` still keeps the last event.
       freshStateFile();
+      setModelSelectionRoutes([{ provider: 'tiny', model: 'nano' }]);
       const forkedEvents = [
-        { seq: 0, type: 'subagent/model-selection-policy', data: { allowedModels: [{ provider: 'tiny', model: 'nano' }] } },
-        { seq: 1, type: 'subagent/model-selection-policy', data: { allowedModels: [{ provider: 'strong', model: 'opus' }] } },
-        { seq: 2, type: 'agent-preset/selected', data: { agentPreset: 'standard' } },
+        { seq: 0, type: 'agent-preset/selected', data: { agentPreset: 'standard' } },
       ];
       const forkedAgent = {
         id: 'policy-4d',
@@ -2386,8 +2403,11 @@ async function runTests() {
       const forkedHost = buildHost(config(), [forkedAgent]);
       await forkedHost.emitAgentCreated(forkedAgent);
       const forkedSection = forkedHost.sections[0].text({ agent: forkedAgent });
-      assert.match(forkedSection, /model: "nano"/, 'forked session inherits first policy via snapshotEvents()');
-      assert.doesNotMatch(forkedSection, /model: "opus"/, 'second policy event is ignored (first policy wins)');
+      assert.match(forkedSection, /model: "nano"/, 'forked session reads the live allowlist');
+      assert.doesNotMatch(forkedSection, /model: "opus"/, 'unauthorized tier stays hidden');
+      setModelSelectionRoutes([{ provider: 'strong', model: 'opus' }]);
+      const updatedSection = forkedHost.sections[0].text({ agent: forkedAgent });
+      assert.match(updatedSection, /model: "opus"/, 'a settings edit applies to the next read without any cache');
       forkedHost.dispose();
 
       // 5. Locking restores the baseline route and labels the decision `baseline`, not `planner`.
@@ -2416,9 +2436,8 @@ async function runTests() {
       assert.equal(lockRes.json.session.lastDecisionReason, 'restore-baseline');
       lockHost.dispose();
 
-      // 6. A policy appended after an early read invalidates the cached "no policy" answer.
+      // 6. Switching the live setting off and on applies to the very next status read.
       freshStateFile();
-      const lateEvents = [];
       const lateAgent = {
         id: 'policy-6',
         options: { provider: 'tx', model: 'kimi-k3.1-pro', agentPreset: 'standard' },
@@ -2432,24 +2451,21 @@ async function runTests() {
           id: 'policy-6',
           header: { origin: 'user', agentPreset: 'standard' },
           deriveMessages: () => [],
-          ownEvents: () => lateEvents,
+          ownEvents: () => [],
         },
       };
       const lateHost = buildHost(config(), [lateAgent]);
       await lateHost.emitAgentCreated(lateAgent);
+      setModelSelectionRoutes(undefined);
       const beforePolicy = await mockHttpCall(lateHost.routes, { url: '/orchestrator/status?sessionId=policy-6' });
       assert.equal(beforePolicy.json.subagentModelSelectionEnabled, false);
-      const latePolicy = {
-        type: 'subagent/model-selection-policy',
-        data: { allowedModels: [{ provider: 'tiny', model: 'nano' }] },
-      };
-      lateEvents.push(latePolicy);
-      lateHost.emitSessionEvent(lateAgent, latePolicy);
+      setModelSelectionRoutes([{ provider: 'tiny', model: 'nano' }]);
       const afterPolicy = await mockHttpCall(lateHost.routes, { url: '/orchestrator/status?sessionId=policy-6' });
-      assert.equal(afterPolicy.json.subagentModelSelectionEnabled, true, 'a late policy invalidates the cached answer');
+      assert.equal(afterPolicy.json.subagentModelSelectionEnabled, true, 'a live settings edit applies to the next read');
       lateHost.dispose();
 
-      // 7. Real DSH Session: the policy is read from an actual session log, not a fixture object.
+      // 7. Real DSH Session: a real Session object flows through reads while the allowlist
+      //     comes from the live Host setting, not from the session log.
       let real = null;
       try {
         const [{ Context }, { SessionStore }] = await Promise.all([
@@ -2468,9 +2484,7 @@ async function runTests() {
         sessionCtx.logger.warn = () => {};
         await sessionCtx.plugin(SessionStore);
         const session = sessionCtx.sessions.create('policy-real');
-        session.append('subagent/model-selection-policy', {
-          allowedModels: [{ provider: 'tiny', model: 'nano' }],
-        });
+        setModelSelectionRoutes([{ provider: 'tiny', model: 'nano' }]);
         const realAgent = {
           id: session.id,
           session,
@@ -2490,8 +2504,8 @@ async function runTests() {
         const realHost = buildHost(config(), [realAgent]);
         await realHost.emitAgentCreated(realAgent);
         const realSection = realHost.sections[0].text({ agent: realAgent });
-        assert.match(realSection, /model: "nano"/, 'real session log yields the Explorer tier');
-        assert.doesNotMatch(realSection, /model: "opus"/, 'real session log filters the unauthorized tier');
+        assert.match(realSection, /model: "nano"/, 'the live setting yields the Explorer tier');
+        assert.doesNotMatch(realSection, /model: "opus"/, 'the live setting filters the unauthorized tier');
         const realStatus = await mockHttpCall(realHost.routes, {
           url: `/orchestrator/status?sessionId=${encodeURIComponent(session.id)}`,
         });
@@ -2520,10 +2534,6 @@ async function runTests() {
         session: {
           id: 'sess-ctx',
           header: { agentPreset: 'standard' },
-          ownEvents: () => [{
-            type: 'subagent/model-selection-policy',
-            data: { allowedModels: [{ provider: 'strong', model: 'm4' }, { provider: 'fast', model: 'flash' }] },
-          }],
           deriveMessages: () => [{ role: 'user', content: 'Fix auth bug' }],
         },
         options: { provider: 'strong', model: 'm4', agentPreset: 'standard' },
@@ -2546,6 +2556,9 @@ async function runTests() {
         },
         agents: { get: (id) => (id === 'sess-ctx' ? agent : undefined), list: () => [agent] },
         planMode: { get: () => ({ active: false }) },
+        subagentModelSelection: {
+          allowedRoutes: () => [{ provider: 'strong', model: 'm4' }, { provider: 'fast', model: 'flash' }],
+        },
       };
       const hostCtx = {
         logger: { info() {}, warn() {}, debug() {} },
@@ -3615,10 +3628,6 @@ async function runTests() {
         session: {
           id: 'sess-consult',
           header: { agentPreset: 'standard' },
-          ownEvents: () => [{
-            type: 'subagent/model-selection-policy',
-            data: { allowedModels: [{ provider: 'strong', model: 'm4' }, { provider: 'fast', model: 'flash' }] },
-          }],
           deriveMessages: () => [
             { role: 'user', content: 'Refactor auth middleware without breaking existing tokens.' },
             {
@@ -3667,6 +3676,9 @@ async function runTests() {
         },
         agents: { get: (id) => (id === 'sess-consult' ? agent : undefined), list: () => [agent] },
         planMode: { get: () => ({ active: nativePlanActive }) },
+        subagentModelSelection: {
+          allowedRoutes: () => [{ provider: 'strong', model: 'm4' }, { provider: 'fast', model: 'flash' }],
+        },
       };
 
       const hostCtx = {

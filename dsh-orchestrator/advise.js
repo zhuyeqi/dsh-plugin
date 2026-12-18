@@ -3,7 +3,7 @@
  *
  * - Guides the main agent to choose the right subagent tier (`Explorer` / `Executor` / `Strong`)
  *   via native `subagent` explicit `provider`/`model`/`reasoning_effort` parameters, filtered by
- *   the Session's durable `subagent/model-selection-policy` (no policy means the parent route only).
+ *   DSH's live `subagentModelSelection` Host setting (selection off means the parent route only).
  * - During Execute phase, guides the Executor to escalate blockers and repeated failures to a
  *   Strong native `subagent` in an isolated context window, with a consecutive-error nudge.
  *
@@ -101,10 +101,11 @@ function isSameSelection(a, b) {
 /**
  * Whether DSH would accept this route for an explicit child selection.
  *
- * `@deepseek-ai/dsh-tool-subagent` authorizes an explicit route against the Session's durable
- * `subagent/model-selection-policy`. Without that event the policy is absent and explicit
- * selection is limited to the parent's own route (`assertAllowedModelSelection`), so there is no
- * "allow everything" answer: an unknown policy must stay restrictive.
+ * `@deepseek-ai/dsh-tool-subagent` authorizes an explicit route against the live
+ * `subagentModelSelection` Host setting. With selection off (or the value unavailable) the
+ * policy is absent and explicit selection is limited to the parent's own route
+ * (`assertAllowedModelSelection`), so there is no "allow everything" answer: an unknown
+ * policy must stay restrictive.
  */
 function isRouteAllowed(target, allowedRoutes, currentRoute) {
   if (!target?.provider || !target?.model) return false;
@@ -235,8 +236,8 @@ export function buildAdviseGuidanceText({
  *
  * @param {object} options
  * @param {(agent: object) => Array<{ provider: string, model: string }> | undefined} [options.getSubagentAllowedRoutes]
- *   Exact routes the Session's durable `subagent/model-selection-policy` authorizes. `undefined`
- *   means no policy is recorded, so only the parent route may be selected explicitly.
+ *   Exact routes DSH's live `subagentModelSelection` setting authorizes. `undefined`
+ *   means selection is off or unavailable, so only the parent route may be selected explicitly.
  */
 export function createAdviseController({
   state,
