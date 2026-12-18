@@ -1,10 +1,9 @@
 /**
- * Browser entry: settings section (watchlist) + keyed tool views.
+ * Browser entry: settings section (watchlist).
  * tsdown wraps this file in window.__ModuleLoader__.load({ id, factory }).
  */
 import { createElement as h } from 'react';
 import { WatchlistPanel } from './client/sidebar';
-import { KLineCard, QuoteCard, SearchCard } from './client/quote-card';
 import { en, zh } from './client/locales';
 
 const NS = 'quote-cn';
@@ -13,7 +12,7 @@ interface QuoteClientContext {
   effect(callback: () => unknown, label?: string): void;
   locale: {
     /** DSH 0.2.x: dictionaries register per locale id (was `{ zh, en }` map). */
-    register(namespace: string, locale: string, dict: Record<string, string>): unknown;
+    register(namespace: string, locale: string, dict: Record<string, string>): () => void;
     bind(namespace: string): (key: string) => string;
   };
   slots: {
@@ -43,22 +42,4 @@ export function apply(ctx: QuoteClientContext) {
     label: () => t('nav'),
     locale: NS,
   }, () => h(WatchlistPanel, { t })));
-
-  ctx.slots.inject('tool.call.toolview', function* () {
-    yield ctx.slots.register({
-      name: 'tool.call.toolview',
-      key: 'quote_get',
-      locale: NS,
-    }, QuoteCard);
-    yield ctx.slots.register({
-      name: 'tool.call.toolview',
-      key: 'quote_search',
-      locale: NS,
-    }, SearchCard);
-    yield ctx.slots.register({
-      name: 'tool.call.toolview',
-      key: 'quote_kline',
-      locale: NS,
-    }, KLineCard);
-  });
 }

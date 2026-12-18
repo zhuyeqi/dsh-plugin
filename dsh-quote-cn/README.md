@@ -1,6 +1,6 @@
 # @zhuyeqi/dsh-quote-cn
 
-A 股行情插件：设置页「行情」自选列表 + 模型可调用的 `quote_get` / `quote_search` / `quote_kline`。
+A 股行情插件：设置页「行情」自选列表。纯界面插件——不注册模型工具，不注入系统提示词。
 
 ## 数据源
 
@@ -28,10 +28,12 @@ target 传本目录的绝对路径；会写入 profile 的 `dsh.profile.bundles`
 改码重新 `pnpm run bundle` 后重启应用即生效。
 
 > 2026-11 兼容性说明：本插件已适配 DSH 0.2.x——`lib/index.js` 零外部运行时依赖
-> （schemastery 已内联，工具定义改为直接注册 raw JSON Schema，不再 import dsh-tools）；
-> 客户端 `dsh.client` 声明补了 `immediately: true` 并修正了 inject 列表；
-> locale 字典改为按 locale 逐个注册；timer 用 `ctx.timer.interval`；
+> （schemastery 已内联）；客户端 `dsh.client` 声明补了 `immediately: true` 并修正了
+> inject 列表；locale 字典改为按 locale 逐个注册；timer 用 `ctx.timer.interval`；
 > 新增插件元信息（`locale/*.json` 的 meta 标题/描述）与 `icon.svg`。
+>
+> 2026-12：0.4.0 起改为纯界面插件——移除 `quote_get` / `quote_search` / `quote_kline`
+> 三个 agent 工具、`systemPrompt` 注入与 `tool.call.toolview` 视图，只保留设置页面板。
 
 不要把 `cordis.patch.yml` 再抄进 profile 的 `cordis.patch.yml`。bundle 层已经注入 `quote-cn` 这一行；再抄一遍会重复 id。
 
@@ -57,15 +59,6 @@ profile 已 `link:` 本目录，所以开发闭环是：改 `src/` → watch 自
   - **大盘指数**：上证指数 / 深证成指 / 创业板指常驻顶部，随轮询刷新。
   - **自选**：输入 `sh600519` 或「茅台」实时搜索，↑↓ 选择、回车或点击下拉候选项加入；完整代码可直接回车。
   - 每行显示现价、涨跌额、涨跌幅与 30 日迷你走势；点击行展开**当日分时图**（含昨收基准线）与详情网格（今开/最高/最低/昨收、成交额/量、换手率、振幅、PE/PB、总市值、数据时间）。停牌股显示灰色「停牌」。
-- 对话：让模型查贵州茅台，它会调用 `quote_get` / `quote_search` / `quote_kline`。
-
-## 工具
-
-| 工具名 | 用途 |
-|---|---|
-| `quote_get` | 实时行情快照 |
-| `quote_search` | 按名称搜索 |
-| `quote_kline` | K 线 |
 
 ## 配置（可选）
 
@@ -90,4 +83,4 @@ plugins:
 ## 已知限制
 
 - 免费源为 L1 快照，可能有延时（「数据时间」字段可对照本机时间）。
-- 节假日只按周末跳过后台轮询；工具查询仍会拉最后收盘价。
+- 节假日只按周末跳过后台轮询。

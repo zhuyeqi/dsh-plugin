@@ -3,6 +3,8 @@
  *
  * One cordis row, named after this package so `dsh-client-modules` can
  * discover `dsh.client` and serve `/plugins/@zhuyeqi/dsh-quote-cn/client.js`.
+ *
+ * UI-only since 0.4.0: no agent tools, no system-prompt sections.
  */
 import z from '@deepseek-ai/schemastery';
 import type { Context } from '@deepseek-ai/cordis';
@@ -10,7 +12,6 @@ import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/cordis-plugin-timer';
 import { createQuoteCnService, type QuoteCnConfig } from './service/quote-cn-service';
 import { mountQuoteRoutes } from './api/routes';
-import { registerQuoteTools } from './tools/index';
 
 export const name = 'quote-cn';
 export const inject = ['timer'];
@@ -41,9 +42,5 @@ export function apply(ctx: Context, config: QuoteCnConfig) {
       () => mountQuoteRoutes(host.webServer, service),
       'quote-cn: http routes',
     );
-  });
-
-  ctx.inject(['tools', 'systemPrompt'], (agent: Context) => {
-    registerQuoteTools(agent, service);
   });
 }
