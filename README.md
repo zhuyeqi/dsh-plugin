@@ -6,9 +6,9 @@ DeepSeek Harness（DSH）社区插件集合，包含多模型智能编排、密�
 
 | 插件 | 包名 | 版本 | 简介 | 文档 |
 |---|---|---|---|---|
-| `dsh-orchestrator` | `@zhuyeqi/dsh-orchestrator` | `0.7.0` | 多模型编排：原生 `/plan` 联动 Strong/Executor 切模 + 三通道强模型顾问协作（`ask_advisor` 同步咨询 + 原生 Subagent） + 三级 Subagent 选模引导 | [README](./dsh-orchestrator/README.md) |
+| `dsh-orchestrator` | `@zhuyeqi/dsh-orchestrator` | `0.7.1` | 多模型编排：原生 `/plan` 联动 Strong/Executor 切模 + 三通道强模型顾问协作（`ask_advisor` 同步咨询 + 原生 Subagent） + 三级 Subagent 选模引导 | [README](./dsh-orchestrator/README.md) |
 | `dsh-key-guard` | `@zhuyeqi/dsh-key-guard` | `0.6.0` | 密钥安全守卫：出站自动脱敏、入站本地还原，真实 Key 不出本机 | [README](./dsh-key-guard/README.md) |
-| `dsh-llm-mmsp` | `@zhuyeqi/dsh-llm-mmsp` | `0.3.1` | 原生 MMSP LLM 适配器：直连 MMSP 服务端，无需本地桥接代理 | [README](./dsh-llm-mmsp/README.md) |
+| `dsh-llm-mmsp` | `@zhuyeqi/dsh-llm-mmsp` | `0.3.2` | 原生 MMSP LLM 适配器：直连 MMSP 服务端，无需本地桥接代理 | [README](./dsh-llm-mmsp/README.md) |
 | `dsh-quote-cn` | `@zhuyeqi/dsh-quote-cn` | `0.3.0` | A 股行情：设置页自选/指数/分时/K 线 + 模型行情工具 | [README](./dsh-quote-cn/README.md) |
 | `dsh-water-reminder` | `@zhuyeqi/dsh-water-reminder` | `1.1.0` | 喝水提醒：输入框下方 dock 行饮水胶囊与定时浮层提醒 | [README](./dsh-water-reminder/README.md) |
 
